@@ -12,6 +12,6 @@ serde.workspace = true
 postcard.workspace = true
 tokio.workspace = true
 
+transport-api.workspace = true
 [dev-dependencies]
 proptest.workspace = true
-transport-api.workspace = true

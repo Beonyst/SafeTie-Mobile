@@ -31,20 +31,18 @@ try {
     }
 } finally { $env:RUSTFLAGS=$initialFlags }
 Invoke-Checked "$bt\aapt2.exe" @("compile","--dir","android\res","-o","$work\res.zip")
-Invoke-Checked "$bt\aapt2.exe" @("link","-I",$platformJar,"--manifest","android\AndroidManifest.xml","--java","$work\gen","-o","$work\raw.apk","$work\res.zip")
+Invoke-Checked "$bt\aapt2.exe" @("link","--rename-manifest-package","org.safetie.preview","-I",$platformJar,"--manifest","android\AndroidManifest.xml","--java","$work\gen","-o","$work\raw.apk","$work\res.zip")
 $sources=(Get-ChildItem "android\java","$work\gen" -Recurse -Filter *.java).FullName
 Invoke-Checked "$jdk\javac.exe" (@("-encoding","UTF-8","-source","8","-target","8","-bootclasspath","$bt\core-lambda-stubs.jar;$platformJar","-d",$classes)+$sources)
 Invoke-Checked "$jdk\jar.exe" @("-J-Djava.io.tmpdir=$work","cf","$work\code.jar","-C",$classes,".")
 Invoke-Checked "$jdk\java.exe" @("-cp","$bt\lib\d8.jar","com.android.tools.r8.D8","--release","--lib",$platformJar,"--min-api","26","--output","$work\dex","$work\code.jar")
 Invoke-Checked "$jdk\jar.exe" @("-J-Djava.io.tmpdir=$work","uf","$work\raw.apk","-C","$work\dex","classes.dex","-C",$work,"lib")
 Invoke-Checked "$bt\zipalign.exe" @("-P","16","4","$work\raw.apk","$work\aligned.apk")
-$key="$env:TEMP\SafeTie-android-test.jks"
+$key="$targetDir\SafeTie-preview-test.jks"
 if (!(Test-Path -LiteralPath $key)){
     Invoke-Checked "$jdk\keytool.exe" @("-genkeypair","-keystore",$key,"-keyalg","RSA","-keysize","3072","-alias","safetie","-validity","3650","-storepass","android","-keypass","android","-dname","CN=SafeTie Test Build")
 }
-$apk="$build\SafeTie-Android-test.apk"
+$apk="$build\SafeTie-0.3.apk"
 Invoke-Checked "$jdk\java.exe" @("-jar","$bt\lib\apksigner.jar","sign","--ks",$key,"--ks-pass","pass:android","--out",$apk,"$work\aligned.apk")
 Invoke-Checked "$jdk\java.exe" @("-jar","$bt\lib\apksigner.jar","verify","--verbose",$apk)
 Get-Item $apk
-
-

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod meeting;
 use crypto::{Error, Result, blocking, hash};
 use identity::{Card, ContactStore, Id, Identity};
 use protocol_btp::BtpSession;

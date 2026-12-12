@@ -19,9 +19,25 @@ import java.util.concurrent.*;
 import org.json.*;
 
 public final class MainActivity extends Activity {
-    private static final int INK=0xff163332, TEAL=0xff006859, BG=0xfff5f8f5,
-        MINT=0xffc8f6d8, WHITE=Color.WHITE, MUTED=0xff546b68;
-    private static final int PICK=11, SAVE=12, CONNECT=13;
+    private int INK,BG,MINT,WHITE,MUTED,accent;
+    private static final int PICK=11,SAVE=12,CONNECT=13,CAMERA=15;
+    private boolean dark,adding;
+    private QrScanner scanner;
+    private void applyColors(){
+        dark=getPreferences(0).getBoolean("dark",false);
+        accent=getPreferences(0).getInt("accent",0xff006859);
+        boolean blue=accent==0xff2856ad;
+        TEAL=dark?(blue?0xffadcaff:0xff8ae5c5):accent;
+        INK=dark?0xffe6f4f0:0xff163332;
+        BG=dark?0xff101c1f:0xfff5f8f5;
+        WHITE=dark?0xff1c2d30:Color.WHITE;
+        MINT=dark?(blue?0xff293f63:0xff18483f):(blue?0xffdfeaff:0xffc8f6d8);
+        MUTED=dark?0xffacc4c1:0xff546b68;
+        root.setBackgroundColor(BG);
+        getWindow().getDecorView().setSystemUiVisibility(dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(dark?BG:0xff163332);
+    }
     private static final ExecutorService WORK=Executors.newSingleThreadExecutor(
         r -> new Thread(null,r,"SafeTie",8*1024*1024));
     private LinearLayout root, body;
@@ -32,7 +48,8 @@ public final class MainActivity extends Activity {
     private final Map<String,String> drafts=new HashMap<>();
     private boolean busy, external;
     private int generation;
-    private Radio radio;
+    private int TEAL;
+private Radio radio;
     private AlertDialog progress;
 
     @Override public void onCreate(Bundle state) {
@@ -40,7 +57,7 @@ public final class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         db=new File(getNoBackupFilesDir(),"profile.redb");
         qr=new File(getCacheDir(),"card.png");
-        root=column();
+        root=column();applyColors();
         root.setOnApplyWindowInsetsListener((v,i)->{
             v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),
                 i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());
@@ -75,7 +92,7 @@ public final class MainActivity extends Activity {
     private Button button(LinearLayout p,String title,boolean strong,Runnable action){
         Button b=new Button(this);
         b.setAllCaps(false);b.setText(title);b.setTextSize(15);
-        b.setTextColor(strong?WHITE:TEAL);b.setBackground(box(strong?TEAL:MINT,15));
+        b.setTextColor(strong?Color.WHITE:TEAL);b.setBackground(box(strong?accent:MINT,15));
         b.setPadding(dp(13),dp(10),dp(13),dp(10));b.setMinHeight(dp(48));b.setMinimumWidth(0);
         b.setOnClickListener(v->{if(!busy)action.run();});
         LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(p.getOrientation()==LinearLayout.VERTICAL?-1:-2,-2);
@@ -91,6 +108,8 @@ public final class MainActivity extends Activity {
         return e;
     }
     private void startPage(String title,Runnable back){
+        stopSearch();
+        if(scanner!=null){scanner.close();scanner=null;}
         root.removeAllViews();
         LinearLayout top=row(root);top.setPadding(dp(14),dp(6),dp(14),dp(6));
         if(back!=null)button(top,"‹",false,back).setMinWidth(dp(46));
@@ -116,8 +135,8 @@ public final class MainActivity extends Activity {
                 if(epoch!=generation||isDestroyed())return;
                 busy=false;
                 if(progress!=null){progress.dismiss();progress=null;}
-                radio=null;
-                if(result==null)toast(failure);else onSuccess.accept(result);
+
+                if(result==null)toast(failure);else {onSuccess.accept(result);if(radio!=null&&data!=null)radio.update(data.optJSONArray("contacts"));}
             });
         });
     }
@@ -125,12 +144,12 @@ public final class MainActivity extends Activity {
         startPage("SafeTie",null);
         boolean fresh=!db.exists();
         LinearLayout cover=column();
-        cover.setBackground(box(INK,22));cover.setPadding(dp(22),dp(22),dp(22),dp(22));
+        cover.setBackground(box(0xff163332,22));cover.setPadding(dp(22),dp(22),dp(22),dp(22));
         body.addView(cover,new LinearLayout.LayoutParams(-1,-2));
         ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.logo);
         cover.addView(logo,dp(52),dp(52));
-        text(cover,"На связи без интернета",23,WHITE);
-        text(cover,"Личный профиль и переписка хранятся на телефоне.",15,MINT);
+        text(cover,"На связи без интернета",23,Color.WHITE);
+        text(cover,"Личный профиль и переписка хранятся на телефоне.",15,0xffc8f6d8);
         text(body,fresh?"Создать профиль":"Открыть профиль",23,INK);
         EditText name=fresh?input(body,"Ваше имя",false):null;
         EditText pass=input(body,"Пароль",true);
@@ -141,15 +160,13 @@ public final class MainActivity extends Activity {
             if(fresh&&(n.isEmpty()||n.getBytes(StandardCharsets.UTF_8).length>64||n.chars().anyMatch(Character::isISOControl))){toast("Введите имя длиной до 64 байтов");return;}
             if(pw.getBytes(StandardCharsets.UTF_8).length<12||(fresh&&!pw.contentEquals(confirm.getText()))){toast("Проверьте длину и повтор пароля");return;}
             pass.setText("");if(fresh)confirm.setText("");
-            request(()->Bridge.run("unlock",db.getPath(),pw,n,null),v->{data=v;contacts();},"Не удалось открыть профиль. Проверьте пароль.");
+            request(()->Bridge.run("unlock",db.getPath(),pw,n,null),v->{data=v;contacts();startRadio();},"Не удалось открыть профиль. Проверьте пароль.");
         });
     }
     private void contacts(){
-        current=null;startPage("SafeTie",null);
+        adding=false;showingProfile=false;if(radio!=null)radio.cancelInvite();current=null;startPage("SafeTie",null);
         text(body,data.optJSONObject("me").optString("name"),22,INK);
-        LinearLayout actions=row(body);
-        button(actions,"Мой QR",false,this::myCode).setLayoutParams(weight());
-        button(actions,"+ Контакт",true,this::pick).setLayoutParams(weight());
+        navigation(0);
         text(body,"Диалоги",22,INK);
         JSONArray list=data.optJSONArray("contacts");
         if(list.length()==0){
@@ -174,14 +191,26 @@ public final class MainActivity extends Activity {
     }
     private String fingerprint(JSONObject card){return card.optString("print").replaceAll("(.{8})(?!$)","$1 ");}
     private void myCode(){
-        request(()->Bridge.run("qr",qr.getPath(),""),v->{
+        request(()->Bridge.run("qr",qr.getPath(),"").put("code",Bridge.run("invite","","").getString("code")),v->{
             startPage("Мой QR",this::contacts);
+            text(body,"Этот код нужно показывать при личной встрече",16,INK);
+            String secret=v.optString("code");
+            TextView token=text(body,secret.replaceAll("(.{4})(?!$)","$1 "),19,TEAL);
+            token.setTypeface(Typeface.MONOSPACE);
+            text(body,"Приём открыт на 2 минуты. Разрешите обнаружение и держите этот экран открытым.",14,MUTED);
+            startRadio();
+            if(radio!=null&&adapter().isEnabled()){
+                radio.invite(secret);
+                token.postDelayed(()->token.setText("Код истёк"),120000);
+                external=true;
+                startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION,120),14);
+            }else token.setText("Включите Bluetooth и откройте код заново");
             ImageView image=new ImageView(this);image.setAdjustViewBounds(true);
             image.setImageBitmap(BitmapFactory.decodeFile(qr.getPath()));body.addView(image,-1,-2);
             text(body,v.optString("name"),20,INK);
             text(body,fingerprint(v),15,TEAL).setTypeface(Typeface.MONOSPACE);
             text(body,"Показывайте код только при личной встрече.",15,MUTED);
-            button(body,"Сохранить PNG",true,()->{
+            button(body,"Сохранить QR в PNG",true,()->{
                 external=true;
                 startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("image/png")
                     .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"SafeTie.png"),SAVE);
@@ -225,21 +254,14 @@ public final class MainActivity extends Activity {
                 return new JSONObject();
             },v->toast("QR сохранён"),"Ошибка записи");
         }else if(requestCode==PICK){
-            request(()->scan(uri),card->new AlertDialog.Builder(this).setTitle(card.optString("name"))
-                .setMessage("Сравните отпечаток с устройством собеседника\n\n"+fingerprint(card))
-                .setNegativeButton("Отмена",null).setPositiveButton("Совпадает",(d,i)->
-                    request(()->Bridge.run("add",card.optString("print"),""),v->{data=v;contacts();},"Карточка уже добавлена или отклонена"))
-                .show(),"Не удалось распознать код. Используйте PNG или чёткий снимок одного QR до 4096 × 4096.");
+            request(()->scan(uri),this::confirmCard,"Не удалось распознать код. Используйте PNG или чёткий снимок одного QR до 4096 × 4096.");
         }
     }
     private void chat(JSONObject card){
         current=card.optString("id");
         String id=current;
         startPage(card.optString("name"),this::contacts);
-        LinearLayout actions=row(body);
-        button(actions,"Принять",false,()->choose(card,false)).setLayoutParams(weight());
-        button(actions,"Подключиться",true,()->choose(card,true)).setLayoutParams(weight());
-        text(body,"Bluetooth  ·  Срок хранения 7 дней",14,MUTED);
+        text(body,"Автообмен по Bluetooth  ·  7 дней",14,MUTED);
         JSONArray history=data.optJSONArray("history");
         DateFormat fmt=DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT);
         for(int i=0;i<history.length();i++){
@@ -274,38 +296,240 @@ public final class MainActivity extends Activity {
         });
         scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN));
     }
-    private void choose(JSONObject card,boolean dial){
-        if(Build.VERSION.SDK_INT>=31&&checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED){
-            requestPermissions(new String[]{android.Manifest.permission.BLUETOOTH_CONNECT},CONNECT);
+    private void theme(boolean night){
+        getPreferences(0).edit().putBoolean("dark",night).apply();applyColors();profile();
+    }
+    private String lockInfo(boolean on){
+        return on?"При возвращении потребуется пароль.":"Профиль останется открытым, пока Android сохраняет приложение в памяти.";
+    }
+    private boolean showingProfile;
+    private void profile(){
+        adding=false;showingProfile=true;
+        startPage("Профиль",null);
+        navigation(2);
+        JSONObject me=data.optJSONObject("me");
+        text(body,me.optString("name"),26,INK);
+        text(body,fingerprint(me),14,MUTED).setTypeface(Typeface.MONOSPACE);
+        button(body,"Мой QR и код встречи",true,this::myCode);
+        LinearLayout appearance=panel();
+        text(appearance,"Оформление",20,INK);
+        LinearLayout themes=row(appearance);
+        tab(themes,"Светлая",!dark,()->theme(false));
+        tab(themes,"Тёмная",dark,()->theme(true));
+        button(appearance,accent==0xff006859?"Акцент · мятный":"Акцент · синий",false,()->{
+            getPreferences(0).edit().putInt("accent",accent==0xff006859?0xff2856ad:0xff006859).apply();
+            applyColors();profile();
+        });
+        LinearLayout privacy=panel();
+        Switch toggle=new Switch(this);
+        toggle.setText("Блокировать при сворачивании");
+        toggle.setTextSize(16);toggle.setTextColor(INK);toggle.setMinHeight(dp(48));
+        toggle.setChecked(getPreferences(0).getBoolean("lockOnStop",true));
+        privacy.addView(toggle,-1,-2);
+        TextView explanation=text(privacy,lockInfo(toggle.isChecked()),14,MUTED);
+        toggle.setOnCheckedChangeListener((b,on)->{
+            getPreferences(0).edit().putBoolean("lockOnStop",on).apply();
+            explanation.setText(lockInfo(on));
+        });
+        text(body,"Синхронизация по Bluetooth работает при открытом профиле. Устройство, которое добавило контакт, подключается автоматически.",15,MUTED);
+        button(body,"Выйти из профиля",false,this::lock);
+        button(body,"Удалить профиль",false,()->new AlertDialog.Builder(this)
+            .setTitle("Удалить профиль с телефона?")
+            .setMessage("Будут удалены ключи, контакты, история и очередь. Восстановление невозможно. Сохранённые отдельно PNG останутся.")
+            .setNegativeButton("Отмена",null).setPositiveButton("Удалить навсегда",(d,i)->{
+                clear();root.removeAllViews();
+                WORK.execute(()->{
+                    boolean ok=!db.exists()||db.delete();
+                    if(ok)getPreferences(0).edit().clear().apply();
+                    runOnUiThread(()->{if(!ok)toast("Не удалось удалить профиль");applyColors();login();});
+                });
+            }).show()).setTextColor(dark?0xffffa69f:0xffad2828);
+    }
+    private boolean permitted(){
+        if(Build.VERSION.SDK_INT>=31)return checkSelfPermission("android.permission.BLUETOOTH_CONNECT")==0&&checkSelfPermission("android.permission.BLUETOOTH_SCAN")==0&&checkSelfPermission("android.permission.BLUETOOTH_ADVERTISE")==0;
+        return checkSelfPermission("android.permission.ACCESS_FINE_LOCATION")==0;
+    }
+    private BluetoothAdapter adapter(){
+        BluetoothManager m=getSystemService(BluetoothManager.class);return m==null?null:m.getAdapter();
+    }
+    private void startRadio(){
+        if(data==null||radio!=null)return;
+        if(!permitted()){
+            requestPermissions(Build.VERSION.SDK_INT>=31?new String[]{"android.permission.BLUETOOTH_CONNECT","android.permission.BLUETOOTH_SCAN","android.permission.BLUETOOTH_ADVERTISE"}:new String[]{"android.permission.ACCESS_FINE_LOCATION"},CONNECT);
             return;
         }
-        BluetoothManager manager=getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter=manager==null?null:manager.getAdapter();
-        if(adapter==null||!adapter.isEnabled()){toast("Включите Bluetooth в настройках");return;}
-        List<BluetoothDevice> devices=new ArrayList<>(adapter.getBondedDevices());
-        if(devices.isEmpty()){toast("Сначала выполните сопряжение в настройках Bluetooth");return;}
-        String[] names=new String[devices.size()];
-        for(int i=0;i<names.length;i++){
-            BluetoothDevice device=devices.get(i);
-            names[i]=device.getName()+" · "+device.getAddress();
+        BluetoothAdapter a=adapter();
+        if(a==null){toast("Bluetooth недоступен");return;}
+        int epoch=generation;
+        radio=new Radio(a,()->runOnUiThread(()->{if(epoch==generation)refresh();}));
+        radio.update(data.optJSONArray("contacts"));
+    }
+    private void refresh(){
+        if(data==null)return;
+        if(busy){root.postDelayed(this::refresh,500);return;}
+        int epoch=generation;
+        WORK.execute(()->{
+            try{
+                JSONObject v=Bridge.run("list","","");
+                runOnUiThread(()->{
+                    if(epoch!=generation||data==null)return;
+                    if(busy){root.postDelayed(this::refresh,500);return;}
+                    boolean changed=!data.optJSONArray("history").toString().equals(v.optJSONArray("history").toString())||
+                        !data.optJSONArray("contacts").toString().equals(v.optJSONArray("contacts").toString());
+                    if(!changed)return;
+                    boolean joined=v.optJSONArray("contacts").length()>data.optJSONArray("contacts").length();
+                    data=v;if(radio!=null)radio.update(v.optJSONArray("contacts"));
+                    if(joined){toast("Контакт добавлен");contacts();return;}
+                    if(current!=null){
+                        JSONArray list=data.optJSONArray("contacts");
+                        for(int i=0;i<list.length();i++)if(current.equals(list.optJSONObject(i).optString("id"))){chat(list.optJSONObject(i));return;}
+                    }else if(!showingProfile&&!adding)contacts();
+                });
+            }catch(Exception ignored){}
+        });
+    }
+    private void tab(LinearLayout bar,String title,boolean selected,Runnable callback){
+        Button b=button(bar,title,selected,callback);
+        LinearLayout.LayoutParams lp=weight();
+        lp.setMargins(dp(2),dp(4),dp(2),dp(4));
+        b.setLayoutParams(lp);
+        b.setTextSize(14);
+        b.setPadding(dp(3),dp(10),dp(3),dp(10));
+        b.setSelected(selected);
+    }
+    private void navigation(int selected){
+        LinearLayout bar=row(root);
+        bar.setPadding(dp(8),dp(6),dp(8),dp(6));
+        bar.setBackgroundColor(WHITE);
+        tab(bar,"Диалоги",selected==0,this::contacts);
+        tab(bar,"Добавить",selected==1,this::addContact);
+        tab(bar,"Профиль",selected==2,this::profile);
+    }
+    private LinearLayout panel(){
+        LinearLayout card=column();
+        card.setBackground(box(WHITE,18));
+        card.setPadding(dp(16),dp(12),dp(16),dp(14));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
+        lp.bottomMargin=dp(14);
+        body.addView(card,lp);
+        return card;
+    }
+    private void addContact(){
+        adding=true;
+        showingProfile=false;
+        current=null;
+        if(radio!=null)radio.cancelInvite();
+        startPage("Добавить контакт",null);
+        navigation(1);
+        LinearLayout camera=panel();
+        text(camera,"QR-код собеседника",20,INK);
+        text(camera,"Попросите собеседника открыть свой QR в профиле. Сверьте имя и отпечаток при встрече.",15,MUTED);
+        button(camera,"Сканировать камерой",true,this::camera);
+        button(camera,"Выбрать изображение",false,this::pick);
+        LinearLayout manual=panel();
+        text(manual,"Код встречи",20,INK);
+        text(manual,"Введите 24 символа с экрана собеседника.",15,MUTED);
+        EditText code=input(manual,"0000 0000 0000 0000 0000 0000",false);
+        code.setBackground(box(BG,12));
+        code.setTypeface(Typeface.MONOSPACE);
+        code.setTextSize(14);
+        code.setFilters(new InputFilter[]{new InputFilter.AllCaps(),new InputFilter.LengthFilter(32)});
+        button(manual,"Найти телефон рядом",true,()->{
+            String secret=code.getText().toString().replaceAll("[- ]","").toUpperCase(Locale.ROOT);
+            if(!secret.matches("[0-9A-F]{24}")){code.setError("Нужны 24 символа от 0 до 9 и от A до F");return;}
+            discover("",secret);
+        });
+    }
+    private void camera(){
+        if(checkSelfPermission(android.Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
+            requestPermissions(new String[]{android.Manifest.permission.CAMERA},CAMERA);
+            return;
         }
-        new AlertDialog.Builder(this).setTitle("Сопряжённое устройство").setItems(names,(d,i)->{
-            Radio task=new Radio();radio=task;
-            progress=new AlertDialog.Builder(this).setTitle(dial?"Подключение":"Ожидание · 30 секунд")
-                .setMessage(dial?"На другом телефоне нажмите «Принять».":"Выберите этот телефон на втором устройстве.")
-                .setCancelable(false).setNegativeButton("Отменить",(x,y)->task.close()).show();
-            request(()->task.sync(adapter,devices.get(i),card.optString("id"),dial),v->{
-                data=v;chat(card);toast("Обмен завершён");
-            },"Обмен прерван. Проверьте контакт, сопряжение и режим приёма.");
-        }).show();
+        startPage("Сканировать QR",this::addContact);
+        text(body,"Поместите весь QR-код в кадр, оставив белую рамку по краям.",16,INK);
+        TextureView preview=new TextureView(this);
+        int size=Math.min(root.getWidth()-dp(40),Math.max(dp(210),root.getHeight()-dp(240)));
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(size,size);
+        params.gravity=Gravity.CENTER_HORIZONTAL;
+        body.addView(preview,params);
+        text(body,"Ищем карточку SafeTie…",15,MUTED);
+        button(body,"Выбрать изображение",false,()->{addContact();pick();});
+        scanner=new QrScanner(preview,new QrScanner.Listener(){
+            public void found(JSONObject card){confirmCard(card);}
+            public void unavailable(){addContact();toast("Камера недоступна. Выберите изображение или введите код.");}
+        });
+    }
+    private void confirmCard(JSONObject card){
+        startPage("Проверить контакт",this::addContact);
+        LinearLayout panel=panel();
+        text(panel,card.optString("name"),24,INK);
+        text(panel,"Сравните отпечаток с тем, что показано на устройстве собеседника.",16,MUTED);
+        text(panel,fingerprint(card),16,TEAL).setTypeface(Typeface.MONOSPACE);
+        button(panel,"Совпадает, добавить",true,()->
+            request(()->Bridge.run("add",card.optString("print"),""),v->{
+                data=v;
+                discover(card.optString("id"),"qr");
+            },"Карточка уже добавлена или отклонена"));
+        button(panel,"Другой код",false,this::addContact);
+    }
+    private BroadcastReceiver search;
+    private void stopSearch(){
+        if(search==null)return;
+        unregisterReceiver(search);
+        search=null;
+        if(permitted()&&adapter()!=null)adapter().cancelDiscovery();
+    }
+    private void discover(String id,String secret){
+        startRadio();
+        if(radio==null||!adapter().isEnabled()){toast("Включите Bluetooth и разрешите поиск устройств");return;}
+        startPage("Телефоны рядом",this::addContact);
+        navigation(1);
+        BluetoothAdapter bt=adapter();
+        TextView status=text(body,"Идёт поиск. Выберите телефон собеседника.",16,MUTED);
+        LinearLayout devices=column();body.addView(devices);
+        Set<BluetoothDevice> found=new HashSet<>();
+        java.util.function.Consumer<BluetoothDevice> add=d->{
+            if(d==null||!found.add(d))return;
+            String name=d.getName()==null?"Телефон":d.getName();
+            button(devices,name+" · "+d.getAddress(),false,()->{
+                stopSearch();
+                status.setText("Устанавливаем связь…");
+                devices.removeAllViews();
+                int epoch=generation;
+                if(radio!=null)radio.meet(d,id,secret,()->runOnUiThread(()->{
+                    if(epoch==generation&&adding)status.setText("Связаться не удалось. Проверьте код и повторите поиск.");
+                }));
+            });
+        };
+        button(body,"Повторить поиск",false,()->discover(id,secret));
+        for(BluetoothDevice d:bt.getBondedDevices())add.accept(d);
+        search=new BroadcastReceiver(){
+            public void onReceive(Context ctx,Intent intent){
+                if(search!=this)return;
+                if(BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(intent.getAction())){
+                    status.setText(found.isEmpty()?"Устройства не найдены. Проверьте видимость телефона.":"Выберите телефон собеседника.");
+                }else add.accept(intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE));
+            }
+        };
+        IntentFilter filter=new IntentFilter(BluetoothDevice.ACTION_FOUND);
+        filter.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
+        if(Build.VERSION.SDK_INT>=33)registerReceiver(search,filter,Context.RECEIVER_EXPORTED);
+        else registerReceiver(search,filter);
+        bt.cancelDiscovery();
+        if(!bt.startDiscovery())status.setText("Поиск не запустился. Проверьте доступ к Bluetooth.");
     }
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
         super.onRequestPermissionsResult(code,permissions,grants);
-        if(code==CONNECT)toast(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED?
-            "Разрешение получено. Выберите действие ещё раз.":"Для обмена требуется доступ к Bluetooth");
+        if(code==CAMERA){
+            if(data!=null&&adding&&grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)camera();
+            else toast("Нет доступа к камере. Можно выбрать файл или ввести код.");
+            return;
+        }
+        if(permitted())startRadio();else toast("Для автоматического обмена разрешите доступ к Bluetooth");
     }
     private void clear(){
-        generation++;busy=false;
+        generation++;busy=false;stopSearch();adding=false;showingProfile=false;
+        if(scanner!=null){scanner.close();scanner=null;}
         if(radio!=null)radio.close();
         if(progress!=null)progress.dismiss();
         progress=null;radio=null;current=null;data=null;drafts.clear();
@@ -316,14 +540,19 @@ public final class MainActivity extends Activity {
         });
     }
     private void lock(){clear();login();}
+    @Override protected void onPause(){
+        if(scanner!=null)addContact();
+        super.onPause();
+    }
     @Override protected void onStop(){
         super.onStop();
-        if(!external&&(data!=null||busy))lock();
+        if(!external&&(data!=null||busy)&&getPreferences(0).getBoolean("lockOnStop",true))lock();
+        else if(scanner!=null)addContact();
     }
     @Override protected void onDestroy(){clear();super.onDestroy();}
     @Override public void onBackPressed(){
         if(busy)return;
         if(data==null){finish();return;}
-        if(current!=null)contacts();else lock();
+        if(scanner!=null||search!=null)addContact();else if(current!=null||showingProfile||adding)contacts();else lock();
     }
 }

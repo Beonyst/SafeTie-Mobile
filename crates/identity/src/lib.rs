@@ -52,7 +52,8 @@ impl Card {
     pub fn digest(&self) -> Result<Id> {
         Ok(crypto::hash(&self.bytes()?))
     }
-    fn bytes(&self) -> Result<Vec<u8>> {
+    /// Canonical card for an authenticated introduction.
+    pub fn bytes(&self) -> Result<Vec<u8>> {
         postcard::to_allocvec(self).map_err(|_| Error::Invalid)
     }
     fn check(&self) -> Result<()> {
@@ -98,7 +99,11 @@ impl Card {
         };
         let mut bytes = vec![];
         grid.decode_to(&mut bytes).map_err(|_| Error::Invalid)?;
-        let card: Self = postcard::from_bytes(&bytes).map_err(|_| Error::Invalid)?;
+        Self::decode(&bytes)
+    }
+    /// Validate a canonical contact card.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let card: Self = postcard::from_bytes(bytes).map_err(|_| Error::Invalid)?;
         card.check()?;
         if card.bytes()? != bytes {
             return Err(Error::Invalid);

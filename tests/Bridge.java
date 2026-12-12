@@ -36,13 +36,17 @@ public final class Bridge {
         if(stream.input.readByte()!=7)throw new AssertionError("ready");
         String card=run("scan",dir.resolve(other+".png").toString(),"","",null);
         String id=field(card,"id");
-        run("add",field(card,"print"),"","",null);
+        String code="010203040506070809ABCDEF";
+        String route=dial?"01:23:45:67:89:AB":"";
+        run("auto","",code,route,stream);
+        if(!run("list","","","",null).contains(id))throw new AssertionError("reciprocal add");
         run("send",id,"from-"+local,"",null);
         String role=dial?"dial":"accept";
         String uuid=field(run("uuid",id,role,"",null),"uuid");
         stream.output.writeUTF(uuid);stream.output.flush();
         if(!uuid.equals(stream.input.readUTF()))throw new AssertionError("UUID mismatch");
-        String history=run("sync",id,role,"",stream);
+        run("auto",dial?id:"","",route,stream);
+        String history=run("list","","","",null);
         if(!history.contains("from-"+other)||!history.contains("from-"+local))throw new AssertionError("history");
         run("lock","","","",null);
     }

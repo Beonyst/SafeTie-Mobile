@@ -90,6 +90,7 @@ async fn command(
     let id = || -> Result<Id> { hex::decode(&a).map_err(failed)?.try_into().map_err(failed) };
     match op {
         "unlock" | "list" => {}
+        "invite" => return Ok(json!({"code":sync::meeting::code()?})),
         "qr" => {
             user.me.card().render(a.as_ref())?;
             return info(user.me.card());
@@ -133,13 +134,12 @@ async fn command(
         }
         _ => return Err(Error::Invalid),
     }
-    let contacts = user
-        .v
-        .contacts()
-        .await?
-        .iter()
-        .map(info)
-        .collect::<Result<Vec<_>>>()?;
+    let mut contacts = Vec::new();
+    for card in user.v.contacts().await? {
+        let mut item = info(&card)?;
+        item["route"] = json!(user.v.route(card.id()).await?.unwrap_or_default());
+        contacts.push(item);
+    }
     let history = user
         .node
         .history()
@@ -184,6 +184,44 @@ pub extern "system" fn Java_org_safetie_app_Bridge_call(
             .build()
             .map_err(failed)?;
         let mut slot = ACCOUNT.lock().map_err(failed)?;
+        if op == "auto" {
+            let user = slot.as_ref().ok_or(Error::Invalid)?;
+            let node = user.node.clone();
+            let vault = user.v.clone();
+            drop(slot);
+            return runtime.block_on(async move {
+                let peer = if a.is_empty() {
+                    None
+                } else {
+                    Some(
+                        vault
+                            .find(hex::decode(a).map_err(failed)?.try_into().map_err(failed)?)
+                            .await?
+                            .ok_or(Error::Invalid)?,
+                    )
+                };
+                let dial = !c.is_empty();
+                let code = if b == "qr" {
+                    Some(sync::meeting::qr_code(
+                        peer.as_ref().ok_or(Error::Invalid)?,
+                    )?)
+                } else if b.is_empty() {
+                    None
+                } else {
+                    Some(b)
+                };
+                let joined = sync::meeting::exchange(
+                    &node,
+                    Box::new(socket.ok_or(Error::Invalid)?),
+                    dial,
+                    peer,
+                    code,
+                    &c,
+                )
+                .await?;
+                Ok(json!({"joined":joined}))
+            });
+        }
         runtime.block_on(command(&mut slot, &op, a, b, c, socket))
     }));
     let data = match response {

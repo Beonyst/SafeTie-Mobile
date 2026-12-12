@@ -1,50 +1,86 @@
 package org.safetie.app;
 
 import android.bluetooth.*;
-import org.json.JSONObject;
+import org.json.*;
 import java.io.*;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.*;
+import android.os.SystemClock;
 
-/** A single user-selected paired route. BTP verifies the pinned contact. */
+/** Keep listening while unlocked. Only the side that initiated a meeting redials. */
 final class Radio implements Closeable {
-    private Closeable active;
-    private boolean closed;
-
-    private synchronized <T extends Closeable> T own(T socket) throws IOException {
-        if (closed) { socket.close(); throw new IOException("Cancelled"); }
-        active = socket;
-        return socket;
+    private static final UUID SERVICE=UUID.fromString("51983c3d-766e-433e-b748-7b0e12cc98a3");
+    private final BluetoothAdapter adapter;
+    private final Runnable changed;
+    private final Set<Closeable> handles=ConcurrentHashMap.newKeySet();
+    private final ScheduledExecutorService timer=Executors.newSingleThreadScheduledExecutor();
+    private final ScheduledExecutorService sender=Executors.newSingleThreadScheduledExecutor();
+    private volatile JSONArray contacts=new JSONArray();
+    private volatile boolean closed;
+    private volatile String code="";
+    private volatile long until;
+    private int index;
+    Radio(BluetoothAdapter a,Runnable callback){
+        adapter=a;changed=callback;
+        new Thread(this::listen,"SafeTie listener").start();
+        sender.scheduleWithFixedDelay(this::tick,1,6,TimeUnit.SECONDS);
     }
-    @Override public synchronized void close() {
-        closed = true;
-        if (active != null) {
-            try { active.close(); } catch (IOException ignored) { }
-        }
-        active = null;
-    }
-    JSONObject sync(BluetoothAdapter adapter, BluetoothDevice selected, String id, boolean dial) throws Exception {
-        String role = dial ? "dial" : "accept";
-        String raw = Bridge.run("uuid", id, role).getString("uuid");
-        UUID uuid = UUID.fromString(raw.replaceFirst("(.{8})(.{4})(.{4})(.{4})(.{12})", "$1-$2-$3-$4-$5"));
-        ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
-        timer.schedule(this::close, 60, TimeUnit.SECONDS);
-        try {
-            if (selected.getBondState() != BluetoothDevice.BOND_BONDED) throw new IOException("Not paired");
-            BluetoothSocket socket;
-            if (dial) {
-                socket = own(selected.createRfcommSocketToServiceRecord(uuid));
-                socket.connect();
-            } else {
-                try (BluetoothServerSocket listener = own(adapter.listenUsingRfcommWithServiceRecord("SafeTie", uuid))) {
-                    socket = own(listener.accept(30000));
-                }
-                if (!selected.equals(socket.getRemoteDevice())) throw new IOException("Wrong peer");
+    void update(JSONArray list){contacts=list;}
+    void invite(String value){code=value;until=SystemClock.elapsedRealtime()+120000;}
+    void cancelInvite(){until=0;code="";}
+    private void listen(){
+        while(!closed){
+            try(BluetoothServerSocket server=adapter.listenUsingInsecureRfcommWithServiceRecord("SafeTie",SERVICE)){
+                handles.add(server);
+                try{
+                    while(!closed){
+                        BluetoothSocket s=server.accept();
+                        String secret=SystemClock.elapsedRealtime()<until?code:"";
+                        try{if(exchange(s,"",secret,false))cancelInvite();}
+                        catch(Exception ignored){}
+                    }
+                }finally{handles.remove(server);}
+            }catch(Exception e){
+                try{Thread.sleep(1500);}catch(InterruptedException stop){return;}
             }
-            return Bridge.run("sync", id, role, "", new Bridge.Pipe(socket));
-        } finally {
-            close();
-            timer.shutdownNow();
         }
+    }
+    private boolean exchange(BluetoothSocket s,String id,String secret,boolean dial)throws Exception{
+        handles.add(s);
+        try(BluetoothSocket connection=s){
+            if(closed)throw new IOException();
+            ScheduledFuture<?> timeout=timer.schedule(()->{try{s.close();}catch(IOException ignored){}},30,TimeUnit.SECONDS);
+            try{
+                if(dial)connection.connect();
+                String address=dial?s.getRemoteDevice().getAddress():"";
+                JSONObject result=Bridge.run("auto",id,secret,address,new Bridge.Pipe(s));
+                if(!closed)changed.run();
+                return result.optBoolean("joined");
+            }finally{timeout.cancel(false);}
+        }finally{handles.remove(s);}
+    }
+    void meet(BluetoothDevice d,String id,String secret,Runnable error){
+        sender.execute(()->{
+            try{exchange(d.createInsecureRfcommSocketToServiceRecord(SERVICE),id,secret,true);}
+            catch(Exception e){if(!closed)error.run();}
+        });
+    }
+    private void tick(){
+        JSONArray list=contacts;
+        for(int i=0;i<list.length()&&!closed;i++){
+            JSONObject item=list.optJSONObject(Math.floorMod(index++,list.length()));
+            String mac=item.optString("route");
+            if(!BluetoothAdapter.checkBluetoothAddress(mac))continue;
+            try{
+                BluetoothDevice peer=adapter.getRemoteDevice(mac);
+                exchange(peer.createInsecureRfcommSocketToServiceRecord(SERVICE),item.optString("id"),"",true);
+            }catch(Exception ignored){}
+            break;
+        }
+    }
+    @Override public void close(){
+        closed=true;cancelInvite();
+        for(Closeable socket:handles)try{socket.close();}catch(IOException ignored){}
+        sender.shutdownNow();timer.shutdownNow();
     }
 }

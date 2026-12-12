@@ -57,6 +57,31 @@ pub struct Vault {
     key: SharedSecret,
 }
 impl Vault {
+    /// Persist the last authenticated outbound route, encrypted in the profile.
+    pub async fn set_route(&self, id: Id, route: String) -> Result<()> {
+        self.write(move |tx, key| {
+            let idx = derive(&key[..], &[b"route".as_slice(), &id].concat())?;
+            let mut t = db(tx.open_table(META))?;
+            let val = seal(key, &idx[..], route.as_bytes())?;
+            db(t.insert(&idx[..], val.as_slice()))?;
+            Ok(())
+        })
+        .await
+    }
+    /// Return an outbound route only for an existing contact.
+    pub async fn route(&self, id: Id) -> Result<Option<String>> {
+        let this = self.clone();
+        blocking(move || {
+            let idx = derive(&this.key[..], &[b"route".as_slice(), &id].concat())?;
+            let tx = db(this.db.begin_read())?;
+            let t = db(tx.open_table(META))?;
+            db(t.get(&idx[..]))?
+                .map(|val| db(String::from_utf8(open(&this.key, &idx[..], val.value())?)))
+                .transpose()
+        })
+        .await
+    }
+
     /// Open a redb file or initialize a new one. Reject other formats.
     pub async fn unlock(path: PathBuf, password: Zeroizing<String>) -> Result<Self> {
         blocking(move || {
@@ -254,6 +279,8 @@ impl ContactStore for Vault {
             let idx = derive(&key[..], &id)?;
             let mut t = db(tx.open_table(CONTACTS))?;
             db(t.remove(&idx[..]))?;
+            let route = derive(&k[..], &[b"route".as_slice(), &id].concat())?;
+            db(db(tx.open_table(META))?.remove(&route[..]))?;
             Ok(())
         })
         .await
