@@ -31,27 +31,41 @@ struct Socket {
     vm: Arc<JavaVM>,
     stream: GlobalRef,
 }
+// A Tokio worker has no Java caller to catch a pending exception at detach.
+// Fail this exchange before any partial record reaches the protocol.
+fn socket_io<T>(
+    vm: &JavaVM,
+    operation: impl FnOnce(&mut JNIEnv<'_>) -> jni::errors::Result<T>,
+) -> Result<T> {
+    let mut env = vm.attach_current_thread().map_err(failed)?;
+    let result = operation(&mut env);
+    if env.exception_check().map_err(failed)? {
+        env.exception_clear().map_err(failed)?;
+        return Err(std::io::Error::other("Bluetooth stream failed").into());
+    }
+    result.map_err(failed)
+}
 #[async_trait::async_trait]
 impl Link for Socket {
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
         let (vm, stream, buf) = (self.vm.clone(), self.stream.clone(), bytes.to_vec());
         blocking(move || {
-            let mut env = vm.attach_current_thread().map_err(failed)?;
-            let array = env.byte_array_from_slice(&buf).map_err(failed)?;
-            env.call_method(&stream, "sendRecord", "([B)V", &[JValue::Object(&array)])
-                .map_err(failed)?;
-            Ok(())
+            socket_io(&vm, |env| {
+                let array = env.byte_array_from_slice(&buf)?;
+                env.call_method(&stream, "sendRecord", "([B)V", &[JValue::Object(&array)])?;
+                Ok(())
+            })
         })
         .await
     }
     async fn read(&mut self, out: &mut [u8]) -> Result<()> {
         let (vm, stream, n) = (self.vm.clone(), self.stream.clone(), out.len());
         let bytes = blocking(move || {
-            let mut env = vm.attach_current_thread().map_err(failed)?;
-            let array = env.new_byte_array(n as i32).map_err(failed)?;
-            env.call_method(&stream, "readRecord", "([B)V", &[JValue::Object(&array)])
-                .map_err(failed)?;
-            env.convert_byte_array(&array).map_err(failed)
+            socket_io(&vm, |env| {
+                let array = env.new_byte_array(n as i32)?;
+                env.call_method(&stream, "readRecord", "([B)V", &[JValue::Object(&array)])?;
+                env.convert_byte_array(&array)
+            })
         })
         .await?;
         out.copy_from_slice(&bytes);

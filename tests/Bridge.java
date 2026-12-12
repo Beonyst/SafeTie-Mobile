@@ -28,6 +28,26 @@ public final class Bridge {
         if(!match.find())throw new AssertionError(key);
         return match.group(1);
     }
+    static void disconnects(){
+        Thread.UncaughtExceptionHandler previous=Thread.getDefaultUncaughtExceptionHandler();
+        java.util.concurrent.atomic.AtomicReference<Throwable> escaped=new java.util.concurrent.atomic.AtomicReference<>();
+        Thread.setDefaultUncaughtExceptionHandler((thread,error)->escaped.compareAndSet(null,error));
+        try{
+            InputStream closed=new InputStream(){
+                public int read()throws IOException{throw new IOException("bt socket closed, read return: -1");}
+            };
+            OutputStream broken=new OutputStream(){
+                public void write(int b)throws IOException{throw new IOException("broken pipe");}
+            };
+            for(Pipe pipe:new Pipe[]{new Pipe(closed,OutputStream.nullOutputStream()),
+                    new Pipe(new ByteArrayInputStream(new byte[5]),OutputStream.nullOutputStream()),
+                    new Pipe(InputStream.nullInputStream(),broken)}){
+                if(!"{\"error\":true}".equals(call("auto","","","",pipe)))
+                    throw new AssertionError("disconnect accepted");
+                if(escaped.get()!=null)throw new AssertionError("uncaught JNI exception",escaped.get());
+            }
+        }finally{Thread.setDefaultUncaughtExceptionHandler(previous);}
+    }
     static void exchange(Path dir,boolean dial,Pipe stream)throws Exception{
         String local=dial?"alpha":"beta", other=dial?"beta":"alpha";
         run("unlock",":memory:","test-fixture-pass",local,null);
@@ -41,6 +61,7 @@ public final class Bridge {
         run("auto","",code,route,stream);
         if(!run("list","","","",null).contains(id))throw new AssertionError("reciprocal add");
         run("send",id,"from-"+local,"",null);
+        if(!dial)disconnects();
         String role=dial?"dial":"accept";
         String uuid=field(run("uuid",id,role,"",null),"uuid");
         stream.output.writeUTF(uuid);stream.output.flush();
