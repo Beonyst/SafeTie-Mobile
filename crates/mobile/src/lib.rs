@@ -1,0 +1,196 @@
+#![deny(unsafe_code)]
+//! JNI boundary. One serialized account, all calls originate on the app worker.
+use crypto::{Error, Result, blocking};
+use identity::{Card, ContactStore, Id, Identity};
+use jni::{
+    JNIEnv, JavaVM,
+    objects::{GlobalRef, JClass, JObject, JString, JValue},
+    sys::jstring,
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use storage::Vault;
+use sync::Node;
+use transport_api::{Connection, Link, PeerInfo};
+use zeroize::Zeroizing;
+
+struct Account {
+    v: Vault,
+    me: Identity,
+    node: Node,
+    pending: Option<Card>,
+}
+static ACCOUNT: Mutex<Option<Account>> = Mutex::new(None);
+fn failed<T>(_: T) -> Error {
+    Error::Invalid
+}
+fn info(c: &Card) -> Result<Value> {
+    Ok(json!({"name":c.name(),"id":hex::encode(c.id()),"print":hex::encode_upper(c.digest()?)}))
+}
+struct Socket {
+    vm: Arc<JavaVM>,
+    stream: GlobalRef,
+}
+#[async_trait::async_trait]
+impl Link for Socket {
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        let (vm, stream, buf) = (self.vm.clone(), self.stream.clone(), bytes.to_vec());
+        blocking(move || {
+            let mut env = vm.attach_current_thread().map_err(failed)?;
+            let array = env.byte_array_from_slice(&buf).map_err(failed)?;
+            env.call_method(&stream, "sendRecord", "([B)V", &[JValue::Object(&array)])
+                .map_err(failed)?;
+            Ok(())
+        })
+        .await
+    }
+    async fn read(&mut self, out: &mut [u8]) -> Result<()> {
+        let (vm, stream, n) = (self.vm.clone(), self.stream.clone(), out.len());
+        let bytes = blocking(move || {
+            let mut env = vm.attach_current_thread().map_err(failed)?;
+            let array = env.new_byte_array(n as i32).map_err(failed)?;
+            env.call_method(&stream, "readRecord", "([B)V", &[JValue::Object(&array)])
+                .map_err(failed)?;
+            env.convert_byte_array(&array).map_err(failed)
+        })
+        .await?;
+        out.copy_from_slice(&bytes);
+        Ok(())
+    }
+}
+async fn command(
+    slot: &mut Option<Account>,
+    op: &str,
+    a: String,
+    mut b: String,
+    c: String,
+    link: Option<Socket>,
+) -> Result<Value> {
+    if op == "lock" {
+        *slot = None;
+        return Ok(json!({}));
+    }
+    if op == "unlock" {
+        let v = Vault::unlock(a.clone().into(), Zeroizing::new(std::mem::take(&mut b))).await?;
+        let init = if c.is_empty() {
+            None
+        } else {
+            Some((c, crypto::random()?))
+        };
+        let me = v.identity(init).await?;
+        let node = Node::new(v.clone(), me.clone());
+        *slot = Some(Account {
+            v,
+            me,
+            node,
+            pending: None,
+        });
+    }
+    let user = slot.as_mut().ok_or(Error::Invalid)?;
+    let id = || -> Result<Id> { hex::decode(&a).map_err(failed)?.try_into().map_err(failed) };
+    match op {
+        "unlock" | "list" => {}
+        "qr" => {
+            user.me.card().render(a.as_ref())?;
+            return info(user.me.card());
+        }
+        "scan" => {
+            user.pending = None;
+            let card = Card::scan(a.as_ref())?;
+            if card.id() == user.me.card().id() || card.address() == user.me.card().address() {
+                return Err(Error::Invalid);
+            }
+            let result = info(&card)?;
+            user.pending = Some(card);
+            return Ok(result);
+        }
+        "add" => {
+            user.v
+                .add(user.pending.take().ok_or(Error::Invalid)?, id()?)
+                .await?
+        }
+        "remove" => user.v.remove(id()?).await?,
+        "send" => {
+            user.node.send(id()?, b).await?;
+        }
+        "uuid" | "sync" => {
+            let peer = user.v.find(id()?).await?.ok_or(Error::Invalid)?;
+            let dial = b == "dial";
+            if op == "uuid" {
+                let (from, to) = if dial {
+                    (user.me.card(), &peer)
+                } else {
+                    (&peer, user.me.card())
+                };
+                return Ok(json!({"uuid":hex::encode(protocol_btp::rfcomm_uuid(from,to)?)}));
+            }
+            let conn = Connection {
+                peer: PeerInfo(peer.address()),
+                link: Box::new(link.ok_or(Error::Invalid)?),
+            };
+            let mut session = protocol_btp::Session::establish(conn, &user.me, &peer, dial).await?;
+            user.node.sync(&mut session, dial).await?;
+        }
+        _ => return Err(Error::Invalid),
+    }
+    let contacts = user
+        .v
+        .contacts()
+        .await?
+        .iter()
+        .map(info)
+        .collect::<Result<Vec<_>>>()?;
+    let history = user
+        .node
+        .history()
+        .await?
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id":hex::encode(m.peer),"out":m.outgoing,"text":m.text,"time":m.timestamp
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"me":info(user.me.card())?,"contacts":contacts,"history":history}))
+}
+
+// Only the exported ABI symbol requires an unsafe attribute; no raw pointer operations.
+// SAFETY: this library exclusively owns the qualified JNI name below.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_safetie_app_Bridge_call(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    op: JString<'_>,
+    a: JString<'_>,
+    b: JString<'_>,
+    c: JString<'_>,
+    stream: JObject<'_>,
+) -> jstring {
+    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {
+        let mut read = |s: &JString<'_>| env.get_string(s).map(String::from).map_err(failed);
+        let (op, a, b, c) = (read(&op)?, read(&a)?, read(&b)?, read(&c)?);
+        let socket = if stream.is_null() {
+            None
+        } else {
+            Some(Socket {
+                vm: Arc::new(env.get_java_vm().map_err(failed)?),
+                stream: env.new_global_ref(stream).map_err(failed)?,
+            })
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .thread_stack_size(4 * 1024 * 1024)
+            .build()
+            .map_err(failed)?;
+        let mut slot = ACCOUNT.lock().map_err(failed)?;
+        runtime.block_on(command(&mut slot, &op, a, b, c, socket))
+    }));
+    let data = match response {
+        Ok(Ok(v)) => v.to_string(),
+        _ => r#"{"error":true}"#.to_owned(),
+    };
+    env.new_string(data)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}

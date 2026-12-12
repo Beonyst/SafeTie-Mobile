@@ -1,0 +1,16 @@
+[package]
+name = "identity"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crypto.workspace = true
+serde.workspace = true
+postcard.workspace = true
+qrcode.workspace = true
+image.workspace = true
+rqrr.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crypto.workspace = true
+identity.workspace = true
+storage.workspace = true
+protocol-btp.workspace = true
+serde.workspace = true
+postcard.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+transport-api.workspace = true

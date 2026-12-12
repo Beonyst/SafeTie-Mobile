@@ -1,0 +1,6 @@
+/build/
+/target/
+*.jks
+*.keystore
+*.redb
+local.properties

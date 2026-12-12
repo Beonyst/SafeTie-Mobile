@@ -1,0 +1,306 @@
+#![forbid(unsafe_code)]
+use async_trait::async_trait;
+use crypto::{Error, Result, SharedSecret, blocking, derive, open, seal};
+use identity::{Card, ContactStore, Id, Identity};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Arc};
+use zeroize::Zeroizing;
+
+type Schema = TableDefinition<'static, &'static [u8], &'static [u8]>;
+const META: Schema = TableDefinition::new("profile_v1");
+const CONTACTS: Schema = TableDefinition::new("contacts_v1");
+const CHUNKS: Schema = TableDefinition::new("chunks_v1");
+const HISTORY: Schema = TableDefinition::new("history_v1");
+
+fn db<T, E>(r: std::result::Result<T, E>) -> Result<T> {
+    r.map_err(|_| Error::Storage)
+}
+fn encode<T: Serialize>(v: &T) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(db(postcard::to_allocvec(v))?))
+}
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    db(postcard::from_bytes(bytes))
+}
+/// Local-only copy, encrypted under a separate history key.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Message {
+    /// Other participant's signing key identifier.
+    pub peer: Id,
+    /// True when composed on this device.
+    pub outgoing: bool,
+    /// Local insertion time in milliseconds since Unix epoch.
+    pub timestamp: u64,
+    /// Authenticated message body.
+    pub text: String,
+}
+impl Message {
+    /// Timestamp the local copy, independent of the sender's clock.
+    pub fn new(peer: Id, outgoing: bool, text: String) -> Result<Self> {
+        let timestamp = db(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))?
+            .as_millis() as u64;
+        Ok(Self {
+            peer,
+            outgoing,
+            text,
+            timestamp,
+        })
+    }
+}
+/// Shared unlocked handle. redb serializes commits and provides snapshot reads.
+#[derive(Clone)]
+pub struct Vault {
+    db: Arc<Database>,
+    key: SharedSecret,
+}
+impl Vault {
+    /// Open a redb file or initialize a new one. Reject other formats.
+    pub async fn unlock(path: PathBuf, password: Zeroizing<String>) -> Result<Self> {
+        blocking(move || {
+            if password.len() < 12 {
+                return Err(Error::Invalid);
+            }
+            let database = if path == std::path::Path::new(":memory:") {
+                db(Database::builder().create_with_backend(redb::backends::InMemoryBackend::new()))?
+            } else {
+                db(Database::create(path))?
+            };
+            let tx = db(database.begin_write())?;
+            let key;
+            {
+                let mut meta = db(tx.open_table(META))?;
+                let header = db(meta.get(b"auth".as_slice()))?.map(|v| v.value().to_vec());
+                let salt = match &header {
+                    Some(h) => h
+                        .get(..16)
+                        .ok_or(Error::Storage)?
+                        .try_into()
+                        .map_err(|_| Error::Storage)?,
+                    None => crypto::random::<16>()?,
+                };
+                let mut master = SharedSecret::default();
+                db(argon2::Argon2::default().hash_password_into(
+                    password.as_bytes(),
+                    &salt,
+                    &mut master[..],
+                ))?;
+                key = derive(&master[..], b"redb/v1")?;
+                if let Some(h) = header {
+                    open(&key, b"auth", &h[16..])?;
+                } else {
+                    if !db(meta.is_empty())? {
+                        return Err(Error::Storage);
+                    }
+                    let mut data = salt.to_vec();
+                    data.extend(seal(&key, b"auth", &[])?);
+                    db(meta.insert(b"auth".as_slice(), data.as_slice()))?;
+                }
+            }
+            for schema in [CONTACTS, CHUNKS, HISTORY] {
+                db(tx.open_table(schema))?;
+            }
+            db(tx.commit())?;
+            Ok(Self {
+                db: Arc::new(database),
+                key,
+            })
+        })
+        .await
+    }
+    async fn write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&WriteTransaction, &SharedSecret) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let this = self.clone();
+        blocking(move || {
+            let tx = db(this.db.begin_write())?;
+            let value = f(&tx, &this.key)?;
+            db(tx.commit())?;
+            Ok(value)
+        })
+        .await
+    }
+    /// Restore the same identity across restarts or create it once.
+    pub async fn identity(&self, init: Option<(String, [u8; 6])>) -> Result<Identity> {
+        self.write(move |tx, key| {
+            let mut table = db(tx.open_table(META))?;
+            let label = b"identity".as_slice();
+            let value = db(table.get(label))?.map(|r| r.value().to_vec());
+            let (mut seed, name, addr): ([u8; 32], String, [u8; 6]) = if let Some(v) = value {
+                decode(&Zeroizing::new(open(key, label, &v)?))?
+            } else {
+                let (name, addr) = init.ok_or(Error::Invalid)?;
+                let data = (crypto::random::<32>()?, name, addr);
+                let value = seal(key, label, &encode(&data)?)?;
+                db(table.insert(label, value.as_slice()))?;
+                data
+            };
+            Identity::restore(std::mem::take(&mut seed).into(), name, addr)
+        })
+        .await
+    }
+    async fn rows<T: Send + 'static>(
+        &self,
+        schema: Schema,
+        domain: &'static [u8],
+        parse: impl Fn(&[u8]) -> Result<T> + Send + 'static,
+    ) -> Result<Vec<T>> {
+        let this = self.clone();
+        blocking(move || {
+            let key = derive(&this.key[..], domain)?;
+            let tx = db(this.db.begin_read())?;
+            let table = db(tx.open_table(schema))?;
+            let mut rows = vec![];
+            for row in db(table.iter())? {
+                let (k, v) = db(row)?;
+                let bytes = Zeroizing::new(open(&key, k.value(), v.value())?);
+                if domain == b"chunks"
+                    && !crypto::equal(
+                        k.value(),
+                        &derive(&this.key[..], &crypto::hash(&bytes))?[..],
+                    )
+                {
+                    return Err(Error::Storage);
+                }
+                rows.push(parse(&bytes)?);
+            }
+            Ok(rows)
+        })
+        .await
+    }
+    /// Atomically insert a unique envelope and, only for a participant, its local copy.
+    pub async fn store(&self, bytes: Vec<u8>, message: Option<Message>) -> Result<bool> {
+        if bytes.len() > 15000 {
+            return Err(Error::Limit);
+        }
+        self.write(move |tx, key| {
+            let id = derive(&key[..], &crypto::hash(&bytes))?;
+            let mut chunks = db(tx.open_table(CHUNKS))?;
+            if db(chunks.get(&id[..]))?.is_some() {
+                return Ok(false);
+            }
+            if db(chunks.len())? >= 1024 {
+                return Err(Error::Limit);
+            }
+            let value = seal(&derive(&key[..], b"chunks")?, &id[..], &bytes)?;
+            db(chunks.insert(&id[..], value.as_slice()))?;
+            if let Some(m) = message {
+                let mut history = db(tx.open_table(HISTORY))?;
+                let value = seal(&derive(&key[..], b"history")?, &id[..], &encode(&m)?)?;
+                db(history.insert(&id[..], value.as_slice()))?;
+            }
+            Ok(true)
+        })
+        .await
+    }
+    /// Read verified ciphertext inventory.
+    pub async fn chunks(&self) -> Result<Vec<Vec<u8>>> {
+        self.rows(CHUNKS, b"chunks", |b| Ok(b.to_vec())).await
+    }
+    /// Local conversation timeline in insertion order, oldest first.
+    pub async fn history(&self) -> Result<Vec<Message>> {
+        let mut rows: Vec<Message> = self.rows(HISTORY, b"history", decode).await?;
+        rows.sort_by_key(|m| m.timestamp);
+        Ok(rows)
+    }
+    /// Remove expired ciphertext and associated local copy together.
+    pub async fn discard(&self, digest: Id) -> Result<()> {
+        self.write(move |tx, k| {
+            let id = derive(&k[..], &digest)?;
+            for schema in [CHUNKS, HISTORY] {
+                let mut t = db(tx.open_table(schema))?;
+                db(t.remove(&id[..]))?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+#[async_trait]
+impl ContactStore for Vault {
+    async fn add(&self, card: Card, confirmed: Id) -> Result<()> {
+        if !crypto::equal(&card.digest()?, &confirmed) {
+            return Err(Error::Invalid);
+        }
+        self.write(move |tx, k| {
+            let mut t = db(tx.open_table(CONTACTS))?;
+            if db(t.len())? >= 256 {
+                return Err(Error::Limit);
+            }
+            let key = derive(&k[..], b"contacts")?;
+            let id = derive(&key[..], &card.id())?;
+            if db(t.get(&id[..]))?.is_some() {
+                return Err(Error::Invalid);
+            }
+            for row in db(t.iter())? {
+                let (idx, value) = db(row)?;
+                let other: Card = decode(&open(&key, idx.value(), value.value())?)?;
+                if other.address() == card.address() {
+                    return Err(Error::Invalid);
+                }
+            }
+            let value = seal(&key, &id[..], &encode(&card)?)?;
+            db(t.insert(&id[..], value.as_slice()))?;
+            Ok(())
+        })
+        .await
+    }
+    async fn remove(&self, id: Id) -> Result<()> {
+        self.write(move |tx, k| {
+            let key = derive(&k[..], b"contacts")?;
+            let idx = derive(&key[..], &id)?;
+            let mut t = db(tx.open_table(CONTACTS))?;
+            db(t.remove(&idx[..]))?;
+            Ok(())
+        })
+        .await
+    }
+    async fn find(&self, id: Id) -> Result<Option<Card>> {
+        let this = self.clone();
+        blocking(move || {
+            let key = derive(&this.key[..], b"contacts")?;
+            let idx = derive(&key[..], &id)?;
+            let tx = db(this.db.begin_read())?;
+            let t = db(tx.open_table(CONTACTS))?;
+            db(t.get(&idx[..]))?
+                .map(|v| decode(&open(&key, &idx[..], v.value())?))
+                .transpose()
+        })
+        .await
+    }
+    async fn contacts(&self) -> Result<Vec<Card>> {
+        self.rows(CONTACTS, b"contacts", decode).await
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn persistence() -> Result<()> {
+        let p =
+            std::env::temp_dir().join(format!("pq-{:x}.db", u64::from_le_bytes(crypto::random()?)));
+        let pass = || Zeroizing::new("test-password".to_string());
+        let v = Vault::unlock(p.clone(), pass()).await?;
+        let a = v.identity(Some(("PrivateName".into(), [1; 6]))).await?;
+        assert!(v.add(a.card().clone(), a.card().id()).await.is_err());
+        v.add(a.card().clone(), a.card().digest()?).await?;
+        drop(v);
+        assert!(!std::fs::read(&p)?.windows(11).any(|s| s == b"PrivateName"));
+        assert!(
+            Vault::unlock(p.clone(), Zeroizing::new("wrong-password".into()))
+                .await
+                .is_err()
+        );
+        let v = Vault::unlock(p.clone(), pass()).await?;
+        assert!(v.identity(None).await?.card() == a.card());
+        assert!(v.find(a.card().id()).await?.is_some());
+        v.remove(a.card().id()).await?;
+        assert!(v.contacts().await?.is_empty());
+        drop(v);
+        std::fs::remove_file(p)?;
+        Ok(())
+    }
+}

@@ -1,0 +1,70 @@
+package org.safetie.app;
+
+import java.io.*;
+import java.nio.file.*;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.*;
+
+/** JVM-only peer fixture. Runs the real JNI library in two independent processes. */
+public final class Bridge {
+    static { System.loadLibrary("safetie_mobile"); }
+    private static native String call(String op,String a,String b,String c,Pipe stream);
+    static final class Pipe {
+        final DataInputStream input;
+        final DataOutputStream output;
+        Pipe(InputStream i,OutputStream o) {
+            input=new DataInputStream(i);output=new DataOutputStream(o);
+        }
+        public void readRecord(byte[] b)throws IOException{input.readFully(b);}
+        public void sendRecord(byte[] b)throws IOException{output.write(b);output.flush();}
+    }
+    static String run(String op,String a,String b,String c,Pipe socket){
+        String data=call(op,a,b,c,socket);
+        if(data==null||data.contains("\"error\":true"))throw new AssertionError(op);
+        return data;
+    }
+    static String field(String data,String key){
+        Matcher match=Pattern.compile("\""+key+"\":\"([a-fA-F0-9]+)\"").matcher(data);
+        if(!match.find())throw new AssertionError(key);
+        return match.group(1);
+    }
+    static void exchange(Path dir,boolean dial,Pipe stream)throws Exception{
+        String local=dial?"alpha":"beta", other=dial?"beta":"alpha";
+        run("unlock",":memory:","test-fixture-pass",local,null);
+        run("qr",dir.resolve(local+".png").toString(),"","",null);
+        stream.output.writeByte(7);stream.output.flush();
+        if(stream.input.readByte()!=7)throw new AssertionError("ready");
+        String card=run("scan",dir.resolve(other+".png").toString(),"","",null);
+        String id=field(card,"id");
+        run("add",field(card,"print"),"","",null);
+        run("send",id,"from-"+local,"",null);
+        String role=dial?"dial":"accept";
+        String uuid=field(run("uuid",id,role,"",null),"uuid");
+        stream.output.writeUTF(uuid);stream.output.flush();
+        if(!uuid.equals(stream.input.readUTF()))throw new AssertionError("UUID mismatch");
+        String history=run("sync",id,role,"",stream);
+        if(!history.contains("from-"+other)||!history.contains("from-"+local))throw new AssertionError("history");
+        run("lock","","","",null);
+    }
+    public static void main(String[] args)throws Exception{
+        if(args.length!=0){
+            exchange(Path.of(args[0]),false,new Pipe(System.in,System.out));
+            return;
+        }
+        Path base=Files.createTempDirectory("safetie-test");
+        Process peer=new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),
+            "-Djava.library.path="+System.getProperty("java.library.path"),"-cp",System.getProperty("java.class.path"),
+            Bridge.class.getName(),base.toString()).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try{
+            peer.onExit().orTimeout(30,TimeUnit.SECONDS).exceptionally(e->{peer.destroyForcibly();return null;});
+            exchange(base,true,new Pipe(peer.getInputStream(),peer.getOutputStream()));
+            if(peer.waitFor()!=0)throw new AssertionError("peer");
+            System.out.println("PASS: QR, UUID, authenticated handshake and bidirectional JNI sync");
+        }finally{
+            peer.destroyForcibly();
+            Files.deleteIfExists(base.resolve("alpha.png"));
+            Files.deleteIfExists(base.resolve("beta.png"));
+            Files.deleteIfExists(base);
+        }
+    }
+}

@@ -1,0 +1,276 @@
+#![forbid(unsafe_code)]
+use crypto::{Error, Result, blocking, hash};
+use identity::{Card, ContactStore, Id, Identity};
+use protocol_btp::BtpSession;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use storage::{Message, Vault};
+const WEEK: u64 = 604800;
+const PAGE: usize = 128;
+fn now() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Limit)?
+        .as_secs())
+}
+#[derive(Serialize, Deserialize)]
+struct Header {
+    to: Id,
+    expires: u64,
+    reply: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    header: Header,
+    body: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
+struct Letter {
+    from: Id,
+    text: String,
+    sig: Vec<u8>,
+}
+fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    postcard::to_allocvec(v).map_err(|_| Error::Invalid)
+}
+fn decode<T: serde::de::DeserializeOwned + Serialize>(raw: &[u8]) -> Result<T> {
+    let v = postcard::from_bytes(raw).map_err(|_| Error::Invalid)?;
+    if encode(&v)? != raw {
+        return Err(Error::Invalid);
+    }
+    Ok(v)
+}
+fn transcript(h: &Header, from: Id, text: &str) -> Result<Vec<u8>> {
+    encode(&(b"letter/v1", h, from, text))
+}
+fn pack(me: &Identity, to: &Card, text: String) -> Result<Vec<u8>> {
+    if text.is_empty() || text.len() > 4096 {
+        return Err(Error::Limit);
+    }
+    let (reply, k) = crypto::encaps(to.key())?;
+    let header = Header {
+        to: to.id(),
+        expires: now()? + WEEK,
+        reply,
+    };
+    let from = me.card().id();
+    let sig = me.sign(&transcript(&header, from, &text)?)?;
+    let body = crypto::seal(&k, &encode(&header)?, &encode(&Letter { from, text, sig })?)?;
+    encode(&Envelope { header, body })
+}
+fn inspect(raw: &[u8]) -> Result<Envelope> {
+    if raw.len() > 8000 {
+        return Err(Error::Limit);
+    }
+    let e: Envelope = decode(raw)?;
+    if e.header.reply.len() != 1120 || e.header.expires > now()? + WEEK + 300 || e.body.len() < 2492
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(e)
+}
+fn unpack(me: &Identity, e: Envelope, contacts: &[Card]) -> Result<(Id, String)> {
+    if e.header.to != me.card().id() || e.header.expires <= now()? {
+        return Err(Error::Invalid);
+    }
+    let k = me.receive(&e.header.reply)?;
+    let m: Letter = decode(&crypto::open(&k, &encode(&e.header)?, &e.body)?)?;
+    let author = contacts
+        .iter()
+        .find(|c| c.id() == m.from)
+        .ok_or(Error::Invalid)?;
+    author.verify(&transcript(&e.header, m.from, &m.text)?, &m.sig)?;
+    Ok((m.from, m.text))
+}
+/// Offline queue, inbox and opaque relay cache.
+#[derive(Clone)]
+pub struct Node {
+    vault: Vault,
+    me: Identity,
+}
+impl Node {
+    /// Bind the unlocked local identity to storage.
+    pub fn new(vault: Vault, me: Identity) -> Self {
+        Self { vault, me }
+    }
+    /// Encrypt and sign for a pinned destination before persisting.
+    pub async fn send(&self, id: Id, text: String) -> Result<Id> {
+        let to = self.vault.find(id).await?.ok_or(Error::Invalid)?;
+        let me = self.me.clone();
+        let outgoing = Message::new(id, true, text.clone())?;
+        let raw = blocking(move || pack(&me, &to, text)).await?;
+        let digest = hash(&raw);
+        self.inventory().await?;
+        self.vault.store(raw, Some(outgoing)).await?;
+        Ok(digest)
+    }
+    /// Clean expired envelopes before reading local history.
+    pub async fn history(&self) -> Result<Vec<Message>> {
+        self.inventory().await?;
+        self.vault.history().await
+    }
+    async fn inventory(&self) -> Result<BTreeMap<Id, Vec<u8>>> {
+        let mut map = BTreeMap::new();
+        for raw in self.vault.chunks().await? {
+            let id = hash(&raw);
+            if inspect(&raw)?.header.expires <= now()? {
+                self.vault.discard(id).await?
+            } else {
+                map.insert(id, raw);
+            }
+        }
+        Ok(map)
+    }
+    /// Return only letters authenticated against current contacts.
+    pub async fn inbox(&self) -> Result<Vec<(Id, String)>> {
+        let map = self.inventory().await?;
+        let contacts = self.vault.contacts().await?;
+        let me = self.me.clone();
+        blocking(move || {
+            let mut out = vec![];
+            for raw in map.into_values() {
+                let e = inspect(&raw)?;
+                if let Ok(letter) = unpack(&me, e, &contacts) {
+                    out.push(letter)
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+    /// Exchange bounded inventories and request missing immutable chunks.
+    /// A broken transfer resumes by content hash at the next encounter.
+    pub async fn sync(&self, s: &mut dyn BtpSession, dial: bool) -> Result<()> {
+        let map = self.inventory().await?;
+        if dial {
+            push(s, &map).await?;
+            self.pull(s, &map).await
+        } else {
+            self.pull(s, &map).await?;
+            push(s, &map).await
+        }
+    }
+    async fn pull(&self, s: &mut dyn BtpSession, map: &BTreeMap<Id, Vec<u8>>) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for _ in 0..=8 {
+            let page: Vec<Id> = decode(&s.recv_stream().await?)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            if page.len() > PAGE || page.iter().any(|id| !seen.insert(*id)) || seen.len() > 1024 {
+                return Err(Error::Invalid);
+            }
+            let want: Vec<_> = page
+                .into_iter()
+                .filter(|id| !map.contains_key(id))
+                .collect();
+            s.send_stream(&encode(&want)?).await?;
+            for id in want {
+                let raw = s.recv_stream().await?;
+                if hash(&raw) != id {
+                    return Err(Error::Invalid);
+                }
+                let e = inspect(&raw)?;
+                if e.header.expires <= now()? {
+                    continue;
+                }
+                let message = if e.header.to == self.me.card().id() {
+                    let contacts = self.vault.contacts().await?;
+                    let me = self.me.clone();
+                    let Ok((peer, text)) = blocking(move || unpack(&me, e, &contacts)).await else {
+                        continue;
+                    };
+                    Some(Message::new(peer, false, text)?)
+                } else {
+                    None
+                };
+                self.vault.store(raw, message).await?;
+            }
+        }
+        Err(Error::Limit)
+    }
+}
+async fn push(s: &mut dyn BtpSession, map: &BTreeMap<Id, Vec<u8>>) -> Result<()> {
+    let ids: Vec<_> = map.keys().copied().collect();
+    for page in ids.chunks(PAGE) {
+        s.send_stream(&encode(&page)?).await?;
+        let wanted: Vec<Id> = decode(&s.recv_stream().await?)?;
+        let mut allowed: BTreeSet<_> = page.iter().copied().collect();
+        for id in wanted {
+            if !allowed.remove(&id) {
+                return Err(Error::Invalid);
+            }
+            s.send_stream(map.get(&id).ok_or(Error::Invalid)?).await?
+        }
+    }
+    s.send_stream(&encode(&Vec::<Id>::new())?).await
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol_btp::Session;
+    use transport_api::{Mock, PeerInfo, Transport};
+    async fn node(n: u8) -> Result<Node> {
+        let v = Vault::unlock(":memory:".into(), "some-test-password".to_string().into()).await?;
+        let me = v.identity(Some((n.to_string(), [n; 6]))).await?;
+        Ok(Node::new(v, me))
+    }
+    async fn meet(a: &Node, b: &Node) -> Result<()> {
+        let p = PeerInfo(b.me.card().address());
+        let (x, y) = Mock::pair(PeerInfo(a.me.card().address()), p);
+        let c = x.connect(&p).await?;
+        let d = y.accept().await?;
+        let (mut s, mut r) = tokio::try_join!(
+            Session::establish(c, &a.me, b.me.card(), true),
+            Session::establish(d, &b.me, a.me.card(), false)
+        )?;
+        tokio::try_join!(a.sync(&mut s, true), b.sync(&mut r, false))?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn relay() -> Result<()> {
+        let (a, b, c) = tokio::try_join!(node(1), node(2), node(3))?;
+        for i in [&a, &b, &c] {
+            for j in [&a, &b, &c] {
+                let card = j.me.card();
+                if i.me.card() != card {
+                    i.vault.add(card.clone(), card.digest()?).await?
+                }
+            }
+        }
+        a.send(c.me.card().id(), "Привет".into()).await?;
+        meet(&a, &b).await?;
+        assert!(b.inbox().await?.is_empty());
+        assert!(b.history().await?.is_empty());
+        assert!(a.history().await?[0].outgoing);
+        let raw = b.vault.chunks().await?.pop().ok_or(Error::Invalid)?;
+        let e = inspect(&raw)?;
+        assert!(
+            crypto::open(
+                &b.me.receive(&e.header.reply)?,
+                &encode(&e.header)?,
+                &e.body
+            )
+            .is_err()
+        );
+        meet(&b, &c).await?;
+        meet(&b, &c).await?;
+        assert_eq!(
+            c.inbox().await?,
+            vec![(a.me.card().id(), "Привет".to_string())]
+        );
+        let letters = c.history().await?;
+        assert_eq!(letters.len(), 1);
+        assert!(!letters[0].outgoing);
+        Ok(())
+    }
+    proptest::proptest! {
+        #[test]
+        fn canonical(ids in proptest::collection::vec(proptest::prelude::any::<Id>(), 0..128)) {
+            let mut b = encode(&ids).unwrap();
+            assert_eq!(decode::<Vec<Id>>(&b).unwrap(), ids);
+            b.push(0);
+            assert!(decode::<Vec<Id>>(&b).is_err());
+        }
+    }
+}

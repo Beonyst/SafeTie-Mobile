@@ -1,0 +1,15 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+identity.workspace = true
+crypto.workspace = true
+redb.workspace = true
+argon2.workspace = true
+zeroize.workspace = true
+postcard.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
