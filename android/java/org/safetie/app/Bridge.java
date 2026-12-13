@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothSocket;
 /** The VM owns all buffers. Rust borrows the stream for one synchronous exchange. */
 final class Bridge {
     static { System.loadLibrary("safetie_mobile"); }
+    static native String frame(byte[] pixels,int side);
     private static native String call(String op, String a, String b, String c, Pipe pipe);
 
     static JSONObject run(String op, String a, String b, String c, Pipe pipe) throws Exception {

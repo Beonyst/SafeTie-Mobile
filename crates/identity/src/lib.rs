@@ -92,6 +92,13 @@ impl Card {
         limits.max_image_height = Some(4096);
         reader.limits(limits);
         let img = reader.decode().map_err(|_| Error::Invalid)?.into_luma8();
+        Self::scan_image(img)
+    }
+    /// Decode one camera frame without saving a photo.
+    pub fn scan_frame(side: u32, bytes: Vec<u8>) -> Result<Self> {
+        Self::scan_image(image::GrayImage::from_raw(side, side, bytes).ok_or(Error::Invalid)?)
+    }
+    fn scan_image(img: image::GrayImage) -> Result<Self> {
         let mut prepared = rqrr::PreparedImage::prepare(img);
         let grids = prepared.detect_grids();
         let [grid] = grids.as_slice() else {

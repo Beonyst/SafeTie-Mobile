@@ -5,6 +5,10 @@ use identity::{Card, ContactStore, Id, Identity};
 use protocol_btp::BtpSession;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use storage::{Message, Vault};
 const WEEK: u64 = 604800;
 const PAGE: usize = 128;
@@ -114,13 +118,22 @@ fn unpack(me: &Identity, e: Envelope, contacts: &[Card]) -> Result<Payload> {
 /// Offline queue, inbox and opaque relay cache.
 #[derive(Clone)]
 pub struct Node {
+    arrivals: Arc<AtomicU64>,
     vault: Vault,
     me: Identity,
 }
 impl Node {
     /// Bind the unlocked local identity to storage.
     pub fn new(vault: Vault, me: Identity) -> Self {
-        Self { vault, me }
+        Self {
+            vault,
+            me,
+            arrivals: Arc::new(AtomicU64::new(0)),
+        }
+    }
+    /// Count new incoming letters committed during this unlocked session.
+    pub fn arrivals(&self) -> u64 {
+        self.arrivals.load(Ordering::Relaxed)
     }
     /// Encrypt and sign for a pinned destination before persisting.
     pub async fn send(&self, id: Id, text: String) -> Result<Id> {
@@ -228,6 +241,7 @@ impl Node {
                             .store_with_receipt(raw, Some(message), Some(ack.clone()))
                             .await?
                         {
+                            self.arrivals.fetch_add(1, Ordering::Relaxed);
                             // Include fresh receipts in this encounter's return inventory.
                             map.insert(hash(&ack), ack);
                         }

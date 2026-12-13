@@ -4,7 +4,7 @@ use crypto::{Error, Result, blocking};
 use identity::{Card, ContactStore, Id, Identity};
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JClass, JObject, JString, JValue},
+    objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue},
     sys::jstring,
 };
 use serde_json::{Value, json};
@@ -84,7 +84,15 @@ async fn command(
         *slot = None;
         return Ok(json!({}));
     }
-    if op == "unlock" {
+    if op == "unlock"
+        && let Some(account) = slot.as_mut()
+    {
+        account
+            .v
+            .verify_password(Zeroizing::new(std::mem::take(&mut b)))
+            .await?;
+        account.pending = None;
+    } else if op == "unlock" {
         let v = Vault::unlock(a.clone().into(), Zeroizing::new(std::mem::take(&mut b))).await?;
         let init = if c.is_empty() {
             None
@@ -104,6 +112,7 @@ async fn command(
     let id = || -> Result<Id> { hex::decode(&a).map_err(failed)?.try_into().map_err(failed) };
     match op {
         "unlock" | "list" => {}
+        "arrivals" => return Ok(json!({"count":user.node.arrivals()})),
         "invite" => return Ok(json!({"code":sync::meeting::code()?})),
         "qr" => {
             user.me.card().render(a.as_ref())?;
@@ -166,6 +175,41 @@ async fn command(
         })
         .collect::<Vec<_>>();
     Ok(json!({"me":info(user.me.card())?,"contacts":contacts,"history":history}))
+}
+
+/// Decode a single square luminance frame from the Android camera.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_safetie_app_Bridge_frame(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    pixels: JByteArray<'_>,
+    side: i32,
+) -> jstring {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<String> {
+        if !(1..=4096).contains(&side)
+            || env.get_array_length(&pixels).map_err(failed)? != side * side
+        {
+            return Err(Error::Limit);
+        }
+        let bytes = env.convert_byte_array(&pixels).map_err(failed)?;
+        let card = Card::scan_frame(side as u32, bytes)?;
+        let mut slot = ACCOUNT.lock().map_err(failed)?;
+        let user = slot.as_mut().ok_or(Error::Invalid)?;
+        if card.id() == user.me.card().id() || card.address() == user.me.card().address() {
+            return Err(Error::Invalid);
+        }
+        let value = info(&card)?.to_string();
+        user.pending = Some(card);
+        Ok(value)
+    }));
+    match result {
+        Ok(Ok(value)) => env
+            .new_string(value)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        _ => std::ptr::null_mut(),
+    }
 }
 
 // Only the exported ABI symbol requires an unsafe attribute; no raw pointer operations.

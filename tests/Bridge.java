@@ -8,6 +8,7 @@ import java.util.regex.*;
 /** JVM-only peer fixture. Runs the real JNI library in two independent processes. */
 public final class Bridge {
     static { System.loadLibrary("safetie_mobile"); }
+    private static native String frame(byte[] pixels,int side);
     private static native String call(String op,String a,String b,String c,Pipe stream);
     static final class Pipe {
         final DataInputStream input;
@@ -51,11 +52,19 @@ public final class Bridge {
     static void exchange(Path dir,boolean dial,Pipe stream)throws Exception{
         String local=dial?"alpha":"beta", other=dial?"beta":"alpha";
         run("unlock",":memory:","test-fixture-pass",local,null);
+        if(!call("unlock",":memory:","wrong-passphrase","",null).contains("\"error\""))throw new AssertionError("invalid password");
+        run("unlock",":memory:","test-fixture-pass","",null);
         run("qr",dir.resolve(local+".png").toString(),"","",null);
         stream.output.writeByte(7);stream.output.flush();
         if(stream.input.readByte()!=7)throw new AssertionError("ready");
         String card=run("scan",dir.resolve(other+".png").toString(),"","",null);
         String id=field(card,"id");
+        java.awt.image.BufferedImage image=javax.imageio.ImageIO.read(dir.resolve(other+".png").toFile());
+        int side=image.getWidth();
+        byte[] pixels=new byte[side*side];
+        for(int y=0;y<side;y++)for(int x=0;x<side;x++)pixels[y*side+x]=(byte)image.getRGB(x,y);
+        if(!id.equals(field(frame(pixels,side),"id")))throw new AssertionError("camera");
+        if(!run("arrivals","","","",null).equals("{\"count\":0}"))throw new AssertionError("baseline");
         String code="010203040506070809ABCDEF";
         String route=dial?"01:23:45:67:89:AB":"";
         run("auto","",code,route,stream);
@@ -70,6 +79,7 @@ public final class Bridge {
         String history=run("list","","","",null);
         if(!history.contains("from-"+other)||!history.contains("from-"+local))throw new AssertionError("history");
         run("auto",dial?id:"","",route,stream);
+        if(!run("arrivals","","","",null).equals("{\"count\":1}"))throw new AssertionError("duplicate or missing arrival");
         String confirmed=run("list","","","",null);
         if(!confirmed.contains("\"status\":\"Доставлено\""))throw new AssertionError("receipt");
         run("lock","","","",null);

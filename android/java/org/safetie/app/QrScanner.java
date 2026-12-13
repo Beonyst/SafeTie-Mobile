@@ -20,6 +20,9 @@ final class QrScanner implements TextureView.SurfaceTextureListener, Closeable {
     interface Listener {
         void found(JSONObject card);
         void unavailable();
+        void ready();
+        void captured();
+        void retry();
     }
     private final TextureView view;
     private final Listener listener;
@@ -31,8 +34,16 @@ final class QrScanner implements TextureView.SurfaceTextureListener, Closeable {
     private CameraCaptureSession session;
     private Surface surface;
     private ImageReader reader;
-    private long next;
-    private boolean decoded;
+    private boolean ready, requested;
+    private CaptureRequest preview;
+    private final Runnable timeout=()->{if(requested)fail();};
+    void capture(){
+        worker.post(()->{
+            if(closed||!ready||requested)return;
+            requested=true;
+            worker.postDelayed(timeout,3000);
+        });
+    }
 
     QrScanner(TextureView view, Listener listener) {
         this.view = view;
@@ -89,7 +100,10 @@ final class QrScanner implements TextureView.SurfaceTextureListener, Closeable {
                                 public void onConfigured(CameraCaptureSession s){
                                     if(closed){s.close();return;}
                                     session=s;
-                                    try{s.setRepeatingRequest(request.build(),null,worker);}
+                                    try{
+                                        preview=request.build();
+                                        s.setRepeatingRequest(preview,null,worker);
+                                    }
                                     catch(Exception e){fail();}
                                 }
                                 public void onConfigureFailed(CameraCaptureSession s){fail();}
@@ -107,29 +121,45 @@ final class QrScanner implements TextureView.SurfaceTextureListener, Closeable {
 
     private void read(ImageReader source){
         if(closed)return;
+        byte[] pixels;
+        int side;
         try(Image frame=source.acquireLatestImage()){
-            if(frame==null || decoded || SystemClock.elapsedRealtime()<next)return;
-            next=SystemClock.elapsedRealtime()+480;
+            if(frame==null)return;
+            if(!ready){
+                ready=true;
+                main.post(()->{if(!closed)listener.ready();});
+            }
+            if(!requested)return;
+            requested=false;
+            worker.removeCallbacks(timeout);
             Image.Plane y=frame.getPlanes()[0];
             ByteBuffer buffer=y.getBuffer();
-            int side=Math.min(frame.getWidth(),frame.getHeight());
+            side=Math.min(frame.getWidth(),frame.getHeight());
             int left=(frame.getWidth()-side)/2,top=(frame.getHeight()-side)/2;
-            Bitmap square=Bitmap.createBitmap(side,side,Bitmap.Config.ARGB_8888);
-            int[] row=new int[side];
-            File file=File.createTempFile("qr-frame-", ".png",view.getContext().getCacheDir());
-            try{
-                for(int r=0;r<side;r++){
-                    int offset=(r+top)*y.getRowStride()+left;
-                    for(int i=0;i<side;i++)row[i]=0xff000000|((buffer.get(offset+i)&255)*0x10101);
-                    square.setPixels(row,0,side,0,r,side,1);
-                }
-                try(OutputStream out=new FileOutputStream(file)){square.compress(Bitmap.CompressFormat.PNG,100,out);}
-                if(closed)return;
-                JSONObject card=Bridge.run("scan",file.getPath(),"");
-                decoded=true;
+            pixels=new byte[side*side];
+            for(int r=0;r<side;r++){
+                buffer.position((r+top)*y.getRowStride()+left);
+                buffer.get(pixels,r*side,side);
+            }
+            session.stopRepeating();
+            main.post(()->{if(!closed)listener.captured();});
+        }catch(Exception e){if(!closed)fail();return;}
+        if(closed)return;
+        try{
+            String result=Bridge.frame(pixels,side);
+            if(result!=null){
+                JSONObject card=new JSONObject(result);
                 main.post(()->{if(!closed)listener.found(card);});
-            }finally{square.recycle();file.delete();}
-        }catch(Exception ignored){ /* No valid SafeTie card in this frame. */ }
+                return;
+            }
+        }catch(Exception ignored){
+            // A frame without a valid contact can be retaken.
+        }finally{Arrays.fill(pixels,(byte)0);}
+        if(closed)return;
+        try{
+            session.setRepeatingRequest(preview,null,worker);
+            main.post(()->{if(!closed)listener.retry();});
+        }catch(Exception e){fail();}
     }
     public void close(){
         if(closed)return;

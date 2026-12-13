@@ -50,13 +50,18 @@ final class Radio implements Closeable {
         try(BluetoothSocket connection=s){
             if(closed)throw new IOException();
             ScheduledFuture<?> timeout=timer.schedule(()->{try{s.close();}catch(IOException ignored){}},30,TimeUnit.SECONDS);
+            boolean connected=false;
             try{
                 if(dial)connection.connect();
+                connected=true;
                 String address=dial?s.getRemoteDevice().getAddress():"";
                 JSONObject result=Bridge.run("auto",id,secret,address,new Bridge.Pipe(s));
-                if(!closed)changed.run();
                 return result.optBoolean("joined");
-            }finally{timeout.cancel(false);}
+            }finally{
+                timeout.cancel(false);
+                // A disconnect may follow a committed incoming message.
+                if(connected&&!closed)changed.run();
+            }
         }finally{handles.remove(s);}
     }
     void meet(BluetoothDevice d,String id,String secret,Runnable error){

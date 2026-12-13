@@ -119,6 +119,28 @@ impl Vault {
         .await
     }
 
+    /// Verify the password again while background sync owns the open database.
+    pub async fn verify_password(&self, password: Zeroizing<String>) -> Result<()> {
+        let this = self.clone();
+        blocking(move || {
+            let tx = db(this.db.begin_read())?;
+            let meta = db(tx.open_table(META))?;
+            let header = db(meta.get(b"auth".as_slice()))?.ok_or(Error::Storage)?;
+            let salt = header.value().get(..16).ok_or(Error::Storage)?;
+            let mut master = SharedSecret::default();
+            db(argon2::Argon2::default().hash_password_into(
+                password.as_bytes(),
+                salt,
+                &mut master[..],
+            ))?;
+            let candidate = derive(&master[..], b"redb/v1")?;
+            if !crypto::equal(&candidate[..], &this.key[..]) {
+                return Err(Error::Invalid);
+            }
+            Ok(())
+        })
+        .await
+    }
     /// Open a redb file or initialize a new one. Reject other formats.
     pub async fn unlock(path: PathBuf, password: Zeroizing<String>) -> Result<Self> {
         blocking(move || {
