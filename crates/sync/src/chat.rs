@@ -1,6 +1,7 @@
 //! Signed, per-recipient group posts and chunked attachments.
 use super::*;
 use base64ct::{Base64, Encoding};
+use std::sync::Arc;
 use storage::Delivery;
 const PREFIX: &str = "\0SafeTie/v2/";
 const PART: usize = 2400;
@@ -48,6 +49,8 @@ struct Part {
 /// One logical chat item, with a file only after full hash verification.
 #[derive(Clone)]
 pub struct Item {
+    /// Digest of the rendered content, independent of the local author label.
+    pub revision: Id,
     /// Contact or group ID.
     pub peer: Id,
     /// Authenticated sender.
@@ -69,7 +72,7 @@ pub struct Timeline {
     /// Groups visible during history retention.
     pub rooms: BTreeMap<Id, Room>,
     /// All messages ordered by local time.
-    pub items: Vec<Item>,
+    pub items: Vec<Arc<Item>>,
 }
 struct Assembly {
     meta: Descriptor,
@@ -91,6 +94,7 @@ fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
     for m in history {
         let author = if m.outgoing { me } else { m.peer };
         let mut item = Item {
+            revision: [0; 32],
             peer: m.peer,
             author,
             text: String::new(),
@@ -101,7 +105,7 @@ fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
         };
         let Some(encoded) = m.text.strip_prefix(PREFIX) else {
             item.text = m.text;
-            result.items.push(item);
+            result.items.push(Arc::new(item));
             continue;
         };
         let Ok(raw) = Base64::decode_vec(encoded) else {
@@ -164,17 +168,158 @@ fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
                 continue;
             }
         }
-        result.items.push(item);
+        result.items.push(Arc::new(item));
+    }
+    for item in &mut result.items {
+        let item = Arc::make_mut(item);
+        let file = item.file.as_ref().map(|(name, data)| (name, hash(data)));
+        item.revision = hash(&encode(&(
+            item.peer,
+            item.author,
+            item.outgoing,
+            item.timestamp,
+            item.delivery,
+            &item.text,
+            file,
+        ))?);
     }
     result.items.sort_by_key(|m| m.timestamp);
     Ok(result)
 }
+// A plain post has its own storage key. Multipart posts share a descriptor
+// across recipients. Keep the authenticated author in the grouping key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Plain(Id),
+    Parts(Id, Id, Id),
+}
+fn group(me: Id, id: Id, m: &Message) -> Result<Group> {
+    if let Some(text) = m.text.strip_prefix(PREFIX)
+        && let Ok(bytes) = Base64::decode_vec(text)
+        && let Ok(part) = decode::<Part>(&bytes)
+    {
+        let author = if m.outgoing { me } else { m.peer };
+        let peer = match &part.meta.room {
+            Some(r) => r.id()?,
+            None => m.peer,
+        };
+        return Ok(Group::Parts(peer, author, hash(&encode(&part.meta)?)));
+    }
+    Ok(Group::Plain(id))
+}
+struct CachedRow {
+    message: Message,
+    group: Group,
+    expires: u64,
+    digest: Id,
+}
+#[derive(Default)]
+pub(super) struct Cache {
+    versions: BTreeMap<Id, u64>,
+    rows: BTreeMap<Id, CachedRow>,
+    rendered: BTreeMap<Group, Timeline>,
+}
+impl Cache {
+    fn apply(&mut self, me: Id, delta: storage::HistoryDelta) -> Result<()> {
+        let mut dirty = BTreeSet::new();
+        let mut updates = BTreeMap::new();
+        for (id, message, raw) in delta.changed {
+            let group = group(me, id, &message)?;
+            dirty.insert(group);
+            updates.insert(
+                id,
+                CachedRow {
+                    message,
+                    group,
+                    expires: inspect(&raw)?.header.expires,
+                    digest: hash(&raw),
+                },
+            );
+        }
+        let mut batches = BTreeMap::<Group, Vec<Message>>::new();
+        for (&id, row) in &self.rows {
+            if !delta.versions.contains_key(&id) || updates.contains_key(&id) {
+                dirty.insert(row.group);
+            }
+        }
+        for (&id, row) in &self.rows {
+            if dirty.contains(&row.group)
+                && delta.versions.contains_key(&id)
+                && !updates.contains_key(&id)
+            {
+                batches
+                    .entry(row.group)
+                    .or_default()
+                    .push(row.message.clone());
+            }
+        }
+        for row in updates.values() {
+            batches
+                .entry(row.group)
+                .or_default()
+                .push(row.message.clone());
+        }
+        // Commit the cursor only after every affected assembly succeeds.
+        let mut rendered = BTreeMap::new();
+        for (group, mut messages) in batches {
+            messages.sort_by_key(|m| m.timestamp);
+            rendered.insert(group, merge(me, messages)?);
+        }
+        self.rows.retain(|id, _| delta.versions.contains_key(id));
+        self.rows.append(&mut updates);
+        self.rendered.retain(|k, _| !dirty.contains(k));
+        self.rendered.append(&mut rendered);
+        self.versions = delta.versions;
+        Ok(())
+    }
+    fn snapshot(&self) -> Timeline {
+        let mut result = Timeline::default();
+        for batch in self.rendered.values() {
+            result.rooms.extend(batch.rooms.clone());
+            result.items.extend(batch.items.iter().cloned());
+        }
+        result.items.sort_by_key(|m| m.timestamp);
+        result
+    }
+}
 impl Node {
-    /// Combine recipient copies and out-of-order parts for display.
+    /// Load the initial snapshot once. Subsequent reads fetch committed changes only.
     pub async fn timeline(&self) -> Result<Timeline> {
-        let history = self.history().await?;
+        Ok(self.current_cache().await?.snapshot())
+    }
+    /// Return raw rows from the same cursor used for the rendered timeline.
+    pub async fn history(&self) -> Result<Vec<Message>> {
+        let cache = self.current_cache().await?;
+        let mut rows: Vec<_> = cache.rows.values().map(|r| r.message.clone()).collect();
+        rows.sort_by_key(|m| m.timestamp);
+        Ok(rows)
+    }
+    async fn current_cache(&self) -> Result<tokio::sync::OwnedMutexGuard<Cache>> {
+        let mut cache = self.cache.clone().lock_owned().await;
         let me = self.me.card().id();
-        blocking(move || merge(me, history)).await
+        loop {
+            let delta = self.vault.history_delta(cache.versions.clone()).await?;
+            if !delta.changed.is_empty() || delta.versions.len() != cache.versions.len() {
+                cache = blocking(move || {
+                    cache.apply(me, delta)?;
+                    Ok(cache)
+                })
+                .await?;
+            }
+            let time = now()?;
+            let expired: Vec<_> = cache
+                .rows
+                .values()
+                .filter(|row| row.expires <= time)
+                .map(|row| row.digest)
+                .collect();
+            if expired.is_empty() {
+                return Ok(cache);
+            }
+            for digest in expired {
+                self.vault.discard(digest).await?;
+            }
+        }
     }
     /// Create a chat with two to five existing contacts and announce it.
     pub async fn create_room(&self, name: String, mut members: Vec<Id>) -> Result<Id> {

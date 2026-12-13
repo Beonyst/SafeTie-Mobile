@@ -7,7 +7,11 @@ use redb::{
     WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use zeroize::Zeroizing;
 
 type Schema = TableDefinition<'static, &'static [u8], &'static [u8]>;
@@ -87,10 +91,22 @@ impl Message {
         })
     }
 }
+/// Session-local versions. No persistent journal or migration is needed.
+#[derive(Default)]
+struct Versions {
+    sequence: u64,
+    live: Option<BTreeMap<Id, u64>>,
+}
+/// A single transaction snapshot. Missing keys in versions are deletions.
+pub struct HistoryDelta {
+    pub versions: BTreeMap<Id, u64>,
+    pub changed: Vec<(Id, Message, Vec<u8>)>,
+}
 /// Shared unlocked handle. redb serializes commits and provides snapshot reads.
 #[derive(Clone)]
 pub struct Vault {
     db: Arc<Database>,
+    versions: Arc<Mutex<Versions>>,
     key: SharedSecret,
 }
 impl Vault {
@@ -135,6 +151,7 @@ impl Vault {
             }
             Ok(Self {
                 db: Arc::new(database),
+                versions: Default::default(),
                 key,
             })
         })
@@ -210,6 +227,7 @@ impl Vault {
             db(tx.commit())?;
             Ok(Self {
                 db: Arc::new(database),
+                versions: Default::default(),
                 key,
             })
         })
@@ -219,12 +237,74 @@ impl Vault {
         &self,
         f: impl FnOnce(&WriteTransaction, &SharedSecret) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.write_rows(move |tx, key, _| f(tx, key)).await
+    }
+    async fn write_rows<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&WriteTransaction, &SharedSecret, &mut Vec<(Id, bool)>) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
         let this = self.clone();
         blocking(move || {
             let tx = db(this.db.begin_write())?;
-            let value = f(&tx, &this.key)?;
+            let mut changes = Vec::new();
+            let result = f(&tx, &this.key, &mut changes)?;
+            // Publish only committed keys, under the same lock as snapshot acquisition.
+            let mut state = db(this.versions.lock())?;
             db(tx.commit())?;
-            Ok(value)
+            if !changes.is_empty() {
+                state.sequence += 1;
+                let seq = state.sequence;
+                if let Some(live) = &mut state.live {
+                    for (id, present) in changes {
+                        if present {
+                            live.insert(id, seq);
+                        } else {
+                            live.remove(&id);
+                        }
+                    }
+                }
+            }
+            Ok(result)
+        })
+        .await
+    }
+    /// Read each row once per revision. The caller must discard its cursor on lock.
+    pub async fn history_delta(&self, known: BTreeMap<Id, u64>) -> Result<HistoryDelta> {
+        let this = self.clone();
+        blocking(move || {
+            let mut state = db(this.versions.lock())?;
+            let tx = db(this.db.begin_read())?;
+            let table = db(tx.open_table(HISTORY))?;
+            if state.live.is_none() {
+                let mut live = BTreeMap::new();
+                for entry in db(table.iter())? {
+                    let (key, _) = db(entry)?;
+                    live.insert(db(key.value().try_into())?, state.sequence);
+                }
+                state.live = Some(live);
+            }
+            let versions = state.live.clone().ok_or(Error::Storage)?;
+            drop(state);
+            let mut changed = Vec::new();
+            let chunks = db(tx.open_table(CHUNKS))?;
+            let hk = derive(&this.key[..], b"history")?;
+            let ck = derive(&this.key[..], b"chunks")?;
+            for (&id, rev) in &versions {
+                if known.get(&id) == Some(rev) {
+                    continue;
+                }
+                let row = db(table.get(&id[..]))?.ok_or(Error::Storage)?;
+                let bytes = Zeroizing::new(open(&hk, &id, row.value())?);
+                let chunk = db(chunks.get(&id[..]))?.ok_or(Error::Storage)?;
+                let raw = open(&ck, &id, chunk.value())?;
+                if !crypto::equal(&id, &derive(&this.key[..], &crypto::hash(&raw))?[..]) {
+                    return Err(Error::Storage);
+                }
+                changed.push((id, Message::from_history(&bytes)?, raw));
+            }
+            Ok(HistoryDelta { versions, changed })
         })
         .await
     }
@@ -290,7 +370,7 @@ impl Vault {
         if bytes.len() > 15000 || receipt.as_ref().is_some_and(|r| r.len() > 15000) {
             return Err(Error::Limit);
         }
-        self.write(move |tx, key| {
+        self.write_rows(move |tx, key, changes| {
             let id = derive(&key[..], &crypto::hash(&bytes))?;
             let mut chunks = db(tx.open_table(CHUNKS))?;
             if db(chunks.get(&id[..]))?.is_some() {
@@ -313,6 +393,7 @@ impl Vault {
                     &id[..],
                     &encode(&(&m, m.delivery))?,
                 )?;
+                changes.push((*id, true));
                 db(history.insert(&id[..], value.as_slice()))?;
             }
             Ok(true)
@@ -321,7 +402,7 @@ impl Vault {
     }
     /// Queue every part for every recipient or roll back the whole send.
     pub async fn enqueue(&self, batch: Vec<(Vec<u8>, Message)>) -> Result<()> {
-        self.write(move |tx, key| {
+        self.write_rows(move |tx, key, changes| {
             let mut chunks = db(tx.open_table(CHUNKS))?;
             let mut history = db(tx.open_table(HISTORY))?;
             if db(chunks.len())? + batch.len() as u64 > 1024 {
@@ -337,6 +418,7 @@ impl Vault {
                 let data = seal(&ck, &idx[..], &raw)?;
                 let row = seal(&hk, &idx[..], &encode(&(&m, m.delivery))?)?;
                 db(chunks.insert(&idx[..], data.as_slice()))?;
+                changes.push((*idx, true));
                 db(history.insert(&idx[..], row.as_slice()))?;
             }
             Ok(())
@@ -360,7 +442,7 @@ impl Vault {
         if ids.is_empty() {
             return Ok(());
         }
-        self.write(move |tx, key| {
+        self.write_rows(move |tx, key, changes| {
             let history_key = derive(&key[..], b"history")?;
             let mut table = db(tx.open_table(HISTORY))?;
             let next = if signer.is_some() {
@@ -380,6 +462,7 @@ impl Vault {
                     continue;
                 }
                 let value = seal(&history_key, &idx[..], &encode(&(m, next))?)?;
+                changes.push((*idx, true));
                 db(table.insert(&idx[..], value.as_slice()))?;
             }
             Ok(())
@@ -388,8 +471,9 @@ impl Vault {
     }
     /// Remove expired ciphertext and associated local copy together.
     pub async fn discard(&self, digest: Id) -> Result<()> {
-        self.write(move |tx, k| {
+        self.write_rows(move |tx, k, changes| {
             let id = derive(&k[..], &digest)?;
+            changes.push((*id, false));
             for schema in [CHUNKS, HISTORY] {
                 let mut t = db(tx.open_table(schema))?;
                 db(t.remove(&id[..]))?;
@@ -460,6 +544,50 @@ impl ContactStore for Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn incremental_snapshots() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "delta-{}.redb",
+            u64::from_le_bytes(crypto::random()?)
+        ));
+        let v = Vault::unlock(path.clone(), Zeroizing::new("test-password".into())).await?;
+        let msg = || Message::new([2; 32], true, "same".into());
+        v.store(vec![1], Some(msg()?)).await?;
+        let first = v.history_delta(Default::default()).await?;
+        assert_eq!(first.changed.len(), 1);
+        assert!(
+            v.history_delta(first.versions.clone())
+                .await?
+                .changed
+                .is_empty()
+        );
+        assert!(
+            v.enqueue(vec![(vec![3], msg()?), (vec![0; 8001], msg()?)])
+                .await
+                .is_err()
+        );
+        assert!(
+            v.history_delta(first.versions.clone())
+                .await?
+                .changed
+                .is_empty()
+        );
+        v.clone().store(vec![2], Some(msg()?)).await?;
+        let next = v.history_delta(first.versions).await?;
+        assert_eq!(next.changed.len(), 1);
+        let id = crypto::hash(&[1]);
+        v.advance(vec![id], None).await?;
+        let sent = v.history_delta(next.versions).await?;
+        assert_eq!(sent.changed.len(), 1);
+        assert!(sent.changed[0].1.delivery == Delivery::Sent);
+        v.discard(id).await?;
+        let removed = v.history_delta(sent.versions).await?;
+        assert!(removed.changed.is_empty());
+        assert_eq!(removed.versions.len(), 1);
+        drop(v);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
     #[tokio::test]
     async fn persistence() -> Result<()> {
         let p =

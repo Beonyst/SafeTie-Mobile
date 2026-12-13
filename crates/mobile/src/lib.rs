@@ -111,8 +111,13 @@ async fn command(
     }
     let user = slot.as_mut().ok_or(Error::Invalid)?;
     let id = || -> Result<Id> { hex::decode(&a).map_err(failed)?.try_into().map_err(failed) };
+    let revisions = match op {
+        "changes" => a.as_str(),
+        "send" => c.as_str(),
+        _ => "",
+    };
     match op {
-        "unlock" | "list" => {}
+        "unlock" | "list" | "changes" => {}
         "arrivals" => return Ok(json!({"count":user.node.arrivals()})),
         "invite" => return Ok(json!({"code":sync::meeting::code()?})),
         "qr" => {
@@ -192,14 +197,36 @@ async fn command(
     let rooms=timeline.rooms.into_iter().map(|(id,r)|json!({
         "name":r.name,"id":hex::encode(id),"members":r.members.into_iter().map(name).collect::<Vec<_>>()
     })).collect::<Vec<_>>();
-    let history=timeline.items.into_iter().map(|m|{
-        let mut item=json!({"id":hex::encode(m.peer),"out":m.outgoing,"status":m.delivery.label(),"text":m.text,"time":m.timestamp,"author":name(m.author)});
-        if let Some((filename,bytes))=m.file{
-            item["file"]=json!(filename);
-            item["bytes"]=json!(Base64::encode_string(&bytes));
+    // References are scoped to the caller's snapshot. Multiple identical posts
+    // consume distinct indices, even when timestamps coincide.
+    let mut previous = std::collections::HashMap::<_, std::collections::VecDeque<_>>::new();
+    for (index, revision) in revisions.split(',').enumerate() {
+        if !revision.is_empty() {
+            previous.entry(revision).or_default().push_back(index);
         }
-        item
-    }).collect::<Vec<_>>();
+    }
+    let mut history = Vec::with_capacity(timeline.items.len());
+    for m in timeline.items {
+        let author = name(m.author);
+        let status = m.delivery.label();
+        let revision = hex::encode(crypto::hash(&[&m.revision[..], author.as_bytes()].concat()));
+        if let Some(index) = previous
+            .get_mut(revision.as_str())
+            .and_then(|q| q.pop_front())
+        {
+            history.push(json!(index));
+            continue;
+        }
+        let mut item = json!({
+            "revision":revision, "id":hex::encode(m.peer), "out":m.outgoing,
+            "status":status, "text":m.text, "time":m.timestamp, "author":author
+        });
+        if let Some((filename, bytes)) = &m.file {
+            item["file"] = json!(filename);
+            item["bytes"] = json!(Base64::encode_string(bytes));
+        }
+        history.push(item);
+    }
     contacts.extend(rooms);
     Ok(json!({"me":info(user.me.card())?,"contacts":contacts,"history":history}))
 }
@@ -229,11 +256,17 @@ pub extern "system" fn Java_org_safetie_app_Bridge_background(
             }
             env.set_byte_array_region(&array, 0, &bytes[..])
                 .map_err(failed)?;
-        } else if slot.is_none() {
+        } else {
             let path = String::from(env.get_string(&path).map_err(failed)?);
             let mut key = crypto::SharedSecret::default();
             let bytes = Zeroizing::new(env.convert_byte_array(&array).map_err(failed)?);
             key.copy_from_slice(&bytes);
+            if let Some(active) = slot.as_ref() {
+                if !crypto::equal(active.v.session_key(), &key[..]) {
+                    return Err(Error::Invalid);
+                }
+                return Ok(());
+            }
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

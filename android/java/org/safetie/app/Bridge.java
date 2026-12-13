@@ -1,6 +1,7 @@
 package org.safetie.app;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 import java.io.IOException;
 import java.io.DataInputStream;
 import java.io.OutputStream;
@@ -20,6 +21,32 @@ final class Bridge {
     }
     static JSONObject run(String op, String a, String b) throws Exception {
         return run(op, a, b, "", null);
+    }
+
+    // Called on WORK. Each numeric entry references this exact immutable snapshot.
+    static JSONObject update(JSONObject base,String peer,String message) throws Exception {
+        JSONArray before=base.getJSONArray("history");
+        StringBuilder revisions=new StringBuilder();
+        for(int i=0;i<before.length();i++){
+            if(i>0)revisions.append(',');
+            revisions.append(before.getJSONObject(i).getString("revision"));
+        }
+        JSONObject next=peer==null ? run("changes",revisions.toString(),"")
+            : run("send",peer,message,revisions.toString(),null);
+        JSONArray rows=next.getJSONArray("history");
+        int prefix=0;
+        for(int i=0;i<rows.length();i++){
+            Object row=rows.get(i);
+            if(row instanceof Number){
+                int index=rows.getInt(i);
+                rows.put(i,before.getJSONObject(index));
+                if(index==i&&prefix==i)prefix++;
+            }
+        }
+        if(prefix==before.length())next.put("appendFrom",prefix);
+        if(prefix==before.length() && prefix==rows.length() && next.getJSONArray("contacts").toString().equals(base.getJSONArray("contacts").toString()))
+            return base;
+        return next;
     }
 
     static final class Pipe {

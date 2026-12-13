@@ -119,6 +119,7 @@ fn unpack(me: &Identity, e: Envelope, contacts: &[Card]) -> Result<Payload> {
 /// Offline queue, inbox and opaque relay cache.
 #[derive(Clone)]
 pub struct Node {
+    cache: std::sync::Arc<tokio::sync::Mutex<chat::Cache>>,
     arrivals: Arc<AtomicU64>,
     vault: Vault,
     me: Identity,
@@ -129,6 +130,7 @@ impl Node {
         Self {
             vault,
             me,
+            cache: Default::default(),
             arrivals: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -146,11 +148,6 @@ impl Node {
         self.inventory().await?;
         self.vault.store(raw, Some(outgoing)).await?;
         Ok(digest)
-    }
-    /// Clean expired envelopes before reading local history.
-    pub async fn history(&self) -> Result<Vec<Message>> {
-        self.inventory().await?;
-        self.vault.history().await
     }
     async fn inventory(&self) -> Result<BTreeMap<Id, Vec<u8>>> {
         let mut map = BTreeMap::new();
@@ -338,6 +335,43 @@ mod tests {
         assert!(b.history().await?.is_empty());
         meet(&a, &c).await?;
         assert!(a.history().await?[0].delivery == storage::Delivery::Delivered);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn reuse_unchanged_rows() -> Result<()> {
+        let (a, b) = tokio::try_join!(node(1), node(2))?;
+        let card = b.me.card();
+        a.vault.add(card.clone(), card.digest()?).await?;
+        let id = a.send(card.id(), "first".into()).await?;
+        let first = a.timeline().await?;
+        let other = a.send(card.id(), "second".into()).await?;
+        let next = a.clone().timeline().await?;
+        let find = |t: &chat::Timeline, text: &str| {
+            t.items.iter().find(|m| m.text == text).unwrap().clone()
+        };
+        assert!(std::sync::Arc::ptr_eq(
+            &first.items[0],
+            &find(&next, "first")
+        ));
+        a.vault.advance(vec![id], None).await?;
+        let sent = a.timeline().await?;
+        assert!(find(&sent, "first").delivery == storage::Delivery::Sent);
+        assert!(std::sync::Arc::ptr_eq(
+            &find(&next, "second"),
+            &find(&sent, "second")
+        ));
+        a.vault.discard(other).await?;
+        assert_eq!(a.timeline().await?.items.len(), 1);
+        let mut expired = inspect(&pack(&a.me, card, "expired".into())?)?;
+        expired.header.expires = 0;
+        a.vault
+            .store(
+                encode(&expired)?,
+                Some(Message::new(card.id(), true, "expired".into())?),
+            )
+            .await?;
+        assert_eq!(a.timeline().await?.items.len(), 1);
+        assert_eq!(a.vault.chunks().await?.len(), 1);
         Ok(())
     }
     #[tokio::test]

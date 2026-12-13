@@ -152,6 +152,47 @@ public final class MainActivity extends Activity {
             });
         });
     }
+    private CancellationSignal biometric;
+    private void authenticate(boolean enroll){
+        if(busy||biometric!=null)return;
+        CancellationSignal signal=new CancellationSignal();
+        biometric=signal;
+        busy=true;
+        WORK.execute(()->{
+            try{
+                javax.crypto.Cipher cipher=BiometricLogin.prepare(this,enroll);
+                runOnUiThread(()->{
+                    if(signal!=biometric)return;
+                    try{
+                        BiometricLogin.prompt(this,cipher,signal,authenticated->{
+                            if(signal!=biometric)return;
+                            biometric=null;
+                            busy=false;
+                            if(authenticated!=cipher||!started){
+                                toast("Биометрия не подтверждена. Доступен вход по паролю.");
+                                return;
+                            }
+                            request(()->BiometricLogin.finish(this,db,enroll,authenticated),v->{
+                                if(enroll)profileIfOpen();
+                                else{data=v;contacts();startRadio();}
+                            },"Биометрический ключ недоступен. Войдите по паролю и подключите биометрию заново.");
+                        });
+                    }catch(RuntimeException failure){biometricError(signal);}
+                });
+            }catch(Exception failure){runOnUiThread(()->biometricError(signal));}
+        });
+    }
+    private void biometricError(CancellationSignal signal){
+        if(signal!=biometric)return;
+        biometric=null;
+        busy=false;
+        toast("Биометрия недоступна. Проверьте настройки телефона или войдите по паролю.");
+    }
+    private void cancelBiometric(){
+        CancellationSignal signal=biometric;
+        biometric=null;
+        if(signal!=null){busy=false;signal.cancel();}
+    }
     private void login(){
         startPage("SafeTie",null);
         boolean fresh=!db.exists();
@@ -189,6 +230,8 @@ public final class MainActivity extends Activity {
             pass.setText("");if(fresh)confirm.setText("");
             request(()->Bridge.run("unlock",db.getPath(),pw,n,null),v->{data=v;contacts();startRadio();},"Не удалось открыть профиль. Проверьте пароль.");
         });
+        if(!fresh&&BiometricLogin.enabled(this))
+            button(body,"Войти по биометрии",false,()->authenticate(false));
     }
     private void contacts(){
         adding=false;showingProfile=false;if(radio!=null)radio.cancelInvite();current=null;startPage("SafeTie",null);
@@ -321,7 +364,7 @@ public final class MainActivity extends Activity {
                             }
                             return Bridge.run("file",peer,filename,android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP),null);
                         }
-                    },v->{data=v;openChat(peer);},"Не удалось отправить файл. Проверьте размер, очередь и контакты.");
+                    },v->{data=v;refreshAfterFile(peer);},"Не удалось отправить файл. Проверьте размер, очередь и контакты.");
                 }).show();
         }else if(requestCode==EXPORT_FILE && exporting!=null){
             JSONObject file=exporting;exporting=null;
@@ -342,11 +385,11 @@ public final class MainActivity extends Activity {
             request(()->scan(uri),this::confirmCard,"Не удалось распознать код. Используйте PNG или чёткий снимок одного QR до 4096 × 4096.");
         }
     }
-    private void openChat(String id){
+    private void refreshAfterFile(String id){
         JSONArray list=data.optJSONArray("contacts");
         for(int i=0;i<list.length();i++){
             JSONObject c=list.optJSONObject(i);
-            if(id.equals(c.optString("id"))){chat(c);return;}
+            if(id.equals(c.optString("id"))){updateMessages(c,true,-1);return;}
         }
         contacts();
     }
@@ -373,26 +416,7 @@ public final class MainActivity extends Activity {
         pageTitle.setTextColor(TEAL);
         pageTitle.setOnClickListener(v->details(card));
         text(body,"Автообмен по Bluetooth  ·  7 дней",14,MUTED);
-        JSONArray history=data.optJSONArray("history");
-        DateFormat fmt=DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT);
-        for(int i=0;i<history.length();i++){
-            JSONObject m=history.optJSONObject(i);
-            if(!id.equals(m.optString("id")))continue;
-            boolean out=m.optBoolean("out");
-            LinearLayout bubble=column();bubble.setBackground(box(out?MINT:WHITE,16));
-            bubble.setPadding(dp(13),dp(6),dp(13),dp(6));
-            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);
-            lp.setMargins(out?dp(42):0,dp(6),out?0:dp(42),0);lp.gravity=out?Gravity.END:Gravity.START;
-            body.addView(bubble,lp);
-            if(!out&&card.has("members"))text(bubble,m.optString("author"),14,TEAL);
-            text(bubble,m.optString("text"),17,INK);
-            if(m.has("file"))button(bubble,"Сохранить файл",false,()->{
-                exporting=m;external=true;
-                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/octet-stream")
-                    .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,m.optString("file")),EXPORT_FILE);
-            });
-            text(bubble,(out?m.optString("status")+" · ":"")+fmt.format(new Date(m.optLong("time"))),12,MUTED);
-        }
+        updateMessages(card,true,-1);
         LinearLayout bar=row(root);bar.setPadding(dp(12),dp(6),dp(12),dp(10));
         button(bar,"+",false,()->{
             external=true;filePeer=id;
@@ -409,9 +433,82 @@ public final class MainActivity extends Activity {
             String msg=draft.getText().toString().trim();
             if(msg.isEmpty())return;
             if(msg.getBytes(StandardCharsets.UTF_8).length>4096){toast("Максимум 4096 байтов");return;}
-            request(()->Bridge.run("send",id,msg),v->{drafts.remove(id);data=v;chat(card);},"Не удалось сохранить сообщение");
+            JSONObject base=data;
+            String submitted=draft.getText().toString();
+            request(()->Bridge.update(base,id,msg),v->{
+                if(submitted.equals(draft.getText().toString()))draft.setText("");
+                data=v;
+                updateMessages(card,true,v.optInt("appendFrom",-1));
+            },"Не удалось сохранить сообщение");
         });
-        scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN));
+    }
+    private LinearLayout bubble(JSONObject card,JSONObject m,DateFormat fmt){
+        boolean out=m.optBoolean("out");
+        LinearLayout bubble=column();bubble.setBackground(box(out?MINT:WHITE,16));
+        bubble.setPadding(dp(13),dp(6),dp(13),dp(6));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);
+        lp.setMargins(out?dp(42):0,dp(6),out?0:dp(42),0);lp.gravity=out?Gravity.END:Gravity.START;
+        bubble.setLayoutParams(lp);
+        bubble.setTag(m.optString("revision"));
+        if(!out&&card.has("members"))text(bubble,m.optString("author"),14,TEAL);
+        text(bubble,m.optString("text"),17,INK);
+        if(m.has("file"))button(bubble,"Сохранить файл",false,()->{
+            exporting=m;external=true;
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/octet-stream")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,m.optString("file")),EXPORT_FILE);
+        });
+        text(bubble,(out?m.optString("status")+" · ":"")+fmt.format(new Date(m.optLong("time"))),12,MUTED);
+        return bubble;
+    }
+    private void updateMessages(JSONObject card,boolean follow,int appendFrom){
+        ScrollView viewport=scroll;
+        LinearLayout content=body;
+        boolean bottom=follow||!viewport.canScrollVertically(1);
+        // Child zero is the caption. Preserve duplicate posts with identical revisions.
+        Map<String,ArrayDeque<View>> existing=new HashMap<>();
+        int firstChild=appendFrom<0?1:content.getChildCount();
+        for(int i=firstChild;i<content.getChildCount();i++){
+            View child=content.getChildAt(i);
+            existing.computeIfAbsent((String)child.getTag(),k->new ArrayDeque<>()).add(child);
+        }
+        JSONArray history=data.optJSONArray("history");
+        DateFormat fmt=DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT);
+        List<View> ordered=new ArrayList<>();
+        View anchor=null;
+        for(int i=Math.max(0,appendFrom);i<history.length();i++){
+            JSONObject m=history.optJSONObject(i);
+            if(!current.equals(m.optString("id")))continue;
+            ArrayDeque<View> matches=existing.get(m.optString("revision"));
+            View view=matches==null?null:matches.poll();
+            if(view==null)view=bubble(card,m,fmt);
+            else if(anchor==null&&view.getBottom()>viewport.getScrollY())anchor=view;
+            ordered.add(view);
+        }
+        boolean changed=false;
+        for(ArrayDeque<View> unused:existing.values()){
+            for(View view:unused){content.removeView(view);changed=true;}
+        }
+        for(int i=0;i<ordered.size();i++){
+            View view=ordered.get(i);
+            if(content.getChildAt(firstChild+i)==view)continue;
+            if(view.getParent()!=null)content.removeView(view);
+            content.addView(view,firstChild+i);
+            changed=true;
+        }
+        if(!changed)return;
+        final View retained=anchor;
+        int offset=anchor==null?0:anchor.getTop()-viewport.getScrollY();
+        viewport.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener(){
+            public boolean onPreDraw(){
+                viewport.getViewTreeObserver().removeOnPreDrawListener(this);
+                if(viewport==scroll){
+                    if(bottom)viewport.scrollTo(0,content.getHeight());
+                    else if(retained!=null&&retained.getParent()==content)
+                        viewport.scrollTo(0,retained.getTop()-offset);
+                }
+                return true;
+            }
+        });
     }
     private void theme(boolean night){
         preferences().edit().putBoolean("dark",night).apply();applyColors();profile();
@@ -454,6 +551,13 @@ public final class MainActivity extends Activity {
             preferences().edit().putBoolean("lockOnStop",on).apply();
             explanation.setText(lockInfo(on));
         });
+        boolean enrolled=BiometricLogin.enabled(this);
+        button(privacy,enrolled?"Отключить биометрию":"Включить вход по биометрии",false,()->{
+            if(!enrolled){authenticate(true);return;}
+            request(()->{BiometricLogin.forget(this);return new JSONObject();},
+                v->profileIfOpen(),"Не удалось отключить биометрию");
+        });
+        text(privacy,"Отпечаток пальца или защищённое распознавание лица. Пароль остаётся доступен.",14,MUTED);
         LinearLayout sync=panel();
         Switch backgroundSwitch=new Switch(this);
         backgroundSwitch.setText("Фоновый обмен по Bluetooth");
@@ -474,7 +578,7 @@ public final class MainActivity extends Activity {
             resume.setText("Восстанавливать обмен после перезапуска");
             resume.setTextSize(16);resume.setTextColor(INK);resume.setMinHeight(dp(48));
             resume.setChecked(ResumeReceiver.enabled(this));sync.addView(resume,-1,-2);
-            text(sync,"Телефон сможет открыть хранилище для обмена без ввода пароля после перезапуска процесса или телефона. Ключ защищён Android Keystore. Вход в интерфейс по-прежнему требует пароль.",14,MUTED);
+            text(sync,"Телефон сможет открыть хранилище для обмена без ввода пароля после перезапуска процесса или телефона. Ключ защищён Android Keystore. Для входа нужен пароль или подключённая биометрия.",14,MUTED);
             resume.setOnCheckedChangeListener((btn,on)->{
                 if(busy){profile();return;}
                 if(!on){
@@ -504,6 +608,7 @@ public final class MainActivity extends Activity {
             .setNegativeButton("Отмена",null).setPositiveButton("Удалить навсегда",(d,i)->{
                 ResumeReceiver.forget(this);clear();root.removeAllViews();
                 WORK.execute(()->{
+                    try{BiometricLogin.forget(this);}catch(Exception ignored){}
                     boolean ok=!db.exists()||db.delete();
                     if(ok)preferences().edit().clear().apply();
                     runOnUiThread(()->{if(!ok)toast("Не удалось удалить профиль");applyColors();login();});
@@ -552,22 +657,23 @@ public final class MainActivity extends Activity {
     private void refresh(){
         if(data==null)return;
         if(busy){root.postDelayed(this::refresh,500);return;}
+        JSONObject base=data;
         int epoch=generation;
         WORK.execute(()->{
             try{
-                JSONObject v=Bridge.run("list","","");
+                JSONObject v=Bridge.update(base,null,null);
                 runOnUiThread(()->{
                     if(epoch!=generation||data==null)return;
                     if(busy){root.postDelayed(this::refresh,500);return;}
-                    boolean changed=!data.optJSONArray("history").toString().equals(v.optJSONArray("history").toString())||
-                        !data.optJSONArray("contacts").toString().equals(v.optJSONArray("contacts").toString());
-                    if(!changed)return;
+                    if(data!=base){refresh();return;}
+                    if(v==base)return;
                     boolean joined=v.optJSONArray("contacts").length()>data.optJSONArray("contacts").length();
                     data=v;if(radio!=null)radio.update(v.optJSONArray("contacts"));
-                    if(joined){toast("Контакт добавлен");contacts();return;}
+                    if(current==null&&joined){toast("Контакт добавлен");contacts();return;}
                     if(current!=null){
                         JSONArray list=data.optJSONArray("contacts");
-                        for(int i=0;i<list.length();i++)if(current.equals(list.optJSONObject(i).optString("id"))){chat(list.optJSONObject(i));return;}
+                        for(int i=0;i<list.length();i++)if(current.equals(list.optJSONObject(i).optString("id"))){updateMessages(list.optJSONObject(i),false,v.optInt("appendFrom",-1));return;}
+                        contacts();
                     }else if(!showingProfile&&!adding)contacts();
                 });
             }catch(Exception ignored){}
@@ -733,6 +839,7 @@ public final class MainActivity extends Activity {
     private void clear(){clear(false);}
     private void clear(boolean keep){
         exporting=null;filePeer=null;
+        cancelBiometric();
         generation++;busy=false;stopSearch();adding=false;showingProfile=false;
         if(scanner!=null){scanner.close();scanner=null;}
         if(radio!=null)radio.cancelInvite();
@@ -756,6 +863,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onStop(){
         super.onStop();
+        cancelBiometric();
         started=false;
         SyncService.detach(observer);
         if(!external && (data!=null||busy) && preferences().getBoolean("lockOnStop",true)){
