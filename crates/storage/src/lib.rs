@@ -25,6 +25,30 @@ fn encode<T: Serialize>(v: &T) -> Result<Zeroizing<Vec<u8>>> {
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     db(postcard::from_bytes(bytes))
 }
+/// Monotonic state of a locally composed message.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Delivery {
+    /// Old history contains no transfer state.
+    Unknown,
+    /// No successful transfer yet.
+    #[default]
+    Queued,
+    /// Written to a neighbour, possibly a relay.
+    Sent,
+    /// The intended recipient signed a receipt.
+    Delivered,
+}
+impl Delivery {
+    /// Outgoing status shared by both interfaces.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Нет подтверждения",
+            Self::Queued => "В очереди",
+            Self::Sent => "Отправлено",
+            Self::Delivered => "Доставлено",
+        }
+    }
+}
 /// Local-only copy, encrypted under a separate history key.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -36,8 +60,20 @@ pub struct Message {
     pub timestamp: u64,
     /// Authenticated message body.
     pub text: String,
+    /// Stored as an optional suffix for compatibility with v1 history.
+    #[serde(skip)]
+    pub delivery: Delivery,
 }
 impl Message {
+    fn from_history(bytes: &[u8]) -> Result<Self> {
+        let (mut message, suffix) = db(postcard::take_from_bytes::<Self>(bytes))?;
+        message.delivery = if suffix.is_empty() {
+            Delivery::Unknown
+        } else {
+            decode(suffix)?
+        };
+        Ok(message)
+    }
     /// Timestamp the local copy, independent of the sender's clock.
     pub fn new(peer: Id, outgoing: bool, text: String) -> Result<Self> {
         let timestamp = db(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))?
@@ -47,6 +83,7 @@ impl Message {
             outgoing,
             text,
             timestamp,
+            delivery: Delivery::Queued,
         })
     }
 }
@@ -198,7 +235,16 @@ impl Vault {
     }
     /// Atomically insert a unique envelope and, only for a participant, its local copy.
     pub async fn store(&self, bytes: Vec<u8>, message: Option<Message>) -> Result<bool> {
-        if bytes.len() > 15000 {
+        self.store_with_receipt(bytes, message, None).await
+    }
+    /// Commit an incoming letter and its encrypted receipt together.
+    pub async fn store_with_receipt(
+        &self,
+        bytes: Vec<u8>,
+        message: Option<Message>,
+        receipt: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        if bytes.len() > 15000 || receipt.as_ref().is_some_and(|r| r.len() > 15000) {
             return Err(Error::Limit);
         }
         self.write(move |tx, key| {
@@ -207,14 +253,23 @@ impl Vault {
             if db(chunks.get(&id[..]))?.is_some() {
                 return Ok(false);
             }
-            if db(chunks.len())? >= 1024 {
+            if db(chunks.len())? + u64::from(receipt.is_some()) >= 1024 {
                 return Err(Error::Limit);
             }
             let value = seal(&derive(&key[..], b"chunks")?, &id[..], &bytes)?;
             db(chunks.insert(&id[..], value.as_slice()))?;
+            if let Some(raw) = receipt {
+                let idx = derive(&key[..], &crypto::hash(&raw))?;
+                let value = seal(&derive(&key[..], b"chunks")?, &idx[..], &raw)?;
+                db(chunks.insert(&idx[..], value.as_slice()))?;
+            }
             if let Some(m) = message {
                 let mut history = db(tx.open_table(HISTORY))?;
-                let value = seal(&derive(&key[..], b"history")?, &id[..], &encode(&m)?)?;
+                let value = seal(
+                    &derive(&key[..], b"history")?,
+                    &id[..],
+                    &encode(&(&m, m.delivery))?,
+                )?;
                 db(history.insert(&id[..], value.as_slice()))?;
             }
             Ok(true)
@@ -227,9 +282,42 @@ impl Vault {
     }
     /// Local conversation timeline in insertion order, oldest first.
     pub async fn history(&self) -> Result<Vec<Message>> {
-        let mut rows: Vec<Message> = self.rows(HISTORY, b"history", decode).await?;
+        let mut rows: Vec<Message> = self
+            .rows(HISTORY, b"history", Message::from_history)
+            .await?;
         rows.sort_by_key(|m| m.timestamp);
         Ok(rows)
+    }
+    /// A receipt can advance only the sender's own row for that exact recipient.
+    pub async fn advance(&self, ids: Vec<Id>, signer: Option<Id>) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.write(move |tx, key| {
+            let history_key = derive(&key[..], b"history")?;
+            let mut table = db(tx.open_table(HISTORY))?;
+            let next = if signer.is_some() {
+                Delivery::Delivered
+            } else {
+                Delivery::Sent
+            };
+            for digest in ids {
+                let idx = derive(&key[..], &digest)?;
+                let Some(row) = db(table.get(&idx[..]))? else {
+                    continue;
+                };
+                let bytes = Zeroizing::new(open(&history_key, &idx[..], row.value())?);
+                drop(row);
+                let m = Message::from_history(&bytes)?;
+                if !m.outgoing || m.delivery >= next || signer.is_some_and(|id| id != m.peer) {
+                    continue;
+                }
+                let value = seal(&history_key, &idx[..], &encode(&(m, next))?)?;
+                db(table.insert(&idx[..], value.as_slice()))?;
+            }
+            Ok(())
+        })
+        .await
     }
     /// Remove expired ciphertext and associated local copy together.
     pub async fn discard(&self, digest: Id) -> Result<()> {

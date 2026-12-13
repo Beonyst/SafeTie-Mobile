@@ -42,7 +42,7 @@ $key="$targetDir\SafeTie-preview-test.jks"
 if (!(Test-Path -LiteralPath $key)){
     Invoke-Checked "$jdk\keytool.exe" @("-genkeypair","-keystore",$key,"-keyalg","RSA","-keysize","3072","-alias","safetie","-validity","3650","-storepass","android","-keypass","android","-dname","CN=SafeTie Test Build")
 }
-$apk="$build\SafeTie-0.3.1.apk"
+$apk="$build\SafeTie-0.3.2.apk"
 Invoke-Checked "$jdk\java.exe" @("-jar","$bt\lib\apksigner.jar","sign","--ks",$key,"--ks-pass","pass:android","--out",$apk,"$work\aligned.apk")
 Invoke-Checked "$jdk\java.exe" @("-jar","$bt\lib\apksigner.jar","verify","--verbose",$apk)
 Get-Item $apk

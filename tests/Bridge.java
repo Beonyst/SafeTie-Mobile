@@ -69,6 +69,9 @@ public final class Bridge {
         run("auto",dial?id:"","",route,stream);
         String history=run("list","","","",null);
         if(!history.contains("from-"+other)||!history.contains("from-"+local))throw new AssertionError("history");
+        run("auto",dial?id:"","",route,stream);
+        String confirmed=run("list","","","",null);
+        if(!confirmed.contains("\"status\":\"Доставлено\""))throw new AssertionError("receipt");
         run("lock","","","",null);
     }
     public static void main(String[] args)throws Exception{

@@ -70,18 +70,46 @@ fn inspect(raw: &[u8]) -> Result<Envelope> {
     }
     Ok(e)
 }
-fn unpack(me: &Identity, e: Envelope, contacts: &[Card]) -> Result<(Id, String)> {
+enum Payload {
+    Text(Id, String),
+    Receipt(Id, Id),
+}
+fn receipt(me: &Identity, author: &Card, digest: Id, expires: u64) -> Result<Vec<u8>> {
+    let (reply, key) = crypto::encaps(author.key())?;
+    let header = Header {
+        to: author.id(),
+        expires,
+        reply,
+    };
+    let from = me.card().id();
+    let sig = me.sign(&encode(&(b"receipt/v1", &header, from, digest))?)?;
+    // The marker is inside the ciphertext. An old reader cannot decode it as a letter.
+    let plain = encode(&([255u8; 32], 255u8, from, digest, sig))?;
+    let body = crypto::seal(&key, &encode(&header)?, &plain)?;
+    encode(&Envelope { header, body })
+}
+fn unpack(me: &Identity, e: Envelope, contacts: &[Card]) -> Result<Payload> {
     if e.header.to != me.card().id() || e.header.expires <= now()? {
         return Err(Error::Invalid);
     }
     let k = me.receive(&e.header.reply)?;
-    let m: Letter = decode(&crypto::open(&k, &encode(&e.header)?, &e.body)?)?;
+    let plain = crypto::open(&k, &encode(&e.header)?, &e.body)?;
+    if let Some(data) = plain.strip_prefix(&[255u8; 33]) {
+        let (from, digest, sig): (Id, Id, Vec<u8>) = decode(data)?;
+        let signer = contacts
+            .iter()
+            .find(|c| c.id() == from)
+            .ok_or(Error::Invalid)?;
+        signer.verify(&encode(&(b"receipt/v1", &e.header, from, digest))?, &sig)?;
+        return Ok(Payload::Receipt(from, digest));
+    }
+    let m: Letter = decode(&plain)?;
     let author = contacts
         .iter()
         .find(|c| c.id() == m.from)
         .ok_or(Error::Invalid)?;
     author.verify(&transcript(&e.header, m.from, &m.text)?, &m.sig)?;
-    Ok((m.from, m.text))
+    Ok(Payload::Text(m.from, m.text))
 }
 /// Offline queue, inbox and opaque relay cache.
 #[derive(Clone)]
@@ -131,8 +159,8 @@ impl Node {
             let mut out = vec![];
             for raw in map.into_values() {
                 let e = inspect(&raw)?;
-                if let Ok(letter) = unpack(&me, e, &contacts) {
-                    out.push(letter)
+                if let Ok(Payload::Text(from, text)) = unpack(&me, e, &contacts) {
+                    out.push((from, text))
                 }
             }
             Ok(out)
@@ -142,16 +170,16 @@ impl Node {
     /// Exchange bounded inventories and request missing immutable chunks.
     /// A broken transfer resumes by content hash at the next encounter.
     pub async fn sync(&self, s: &mut dyn BtpSession, dial: bool) -> Result<()> {
-        let map = self.inventory().await?;
+        let mut map = self.inventory().await?;
         if dial {
-            push(s, &map).await?;
-            self.pull(s, &map).await
+            push(s, &map, &self.vault).await?;
+            self.pull(s, &mut map).await
         } else {
-            self.pull(s, &map).await?;
-            push(s, &map).await
+            self.pull(s, &mut map).await?;
+            push(s, &map, &self.vault).await
         }
     }
-    async fn pull(&self, s: &mut dyn BtpSession, map: &BTreeMap<Id, Vec<u8>>) -> Result<()> {
+    async fn pull(&self, s: &mut dyn BtpSession, map: &mut BTreeMap<Id, Vec<u8>>) -> Result<()> {
         let mut seen = BTreeSet::new();
         for _ in 0..=8 {
             let page: Vec<Id> = decode(&s.recv_stream().await?)?;
@@ -175,34 +203,54 @@ impl Node {
                 if e.header.expires <= now()? {
                     continue;
                 }
-                let message = if e.header.to == self.me.card().id() {
-                    let contacts = self.vault.contacts().await?;
-                    let me = self.me.clone();
-                    let Ok((peer, text)) = blocking(move || unpack(&me, e, &contacts)).await else {
-                        continue;
-                    };
-                    Some(Message::new(peer, false, text)?)
-                } else {
-                    None
+                if e.header.to != self.me.card().id() {
+                    self.vault.store(raw, None).await?;
+                    continue;
+                }
+                let contacts = self.vault.contacts().await?;
+                let me = self.me.clone();
+                let expires = e.header.expires;
+                let Ok(payload) = blocking(move || unpack(&me, e, &contacts)).await else {
+                    continue;
                 };
-                self.vault.store(raw, message).await?;
+                match payload {
+                    Payload::Receipt(signer, digest) => {
+                        self.vault.advance(vec![digest], Some(signer)).await?;
+                        self.vault.store(raw, None).await?;
+                    }
+                    Payload::Text(peer, text) => {
+                        let me = self.me.clone();
+                        let author = self.vault.find(peer).await?.ok_or(Error::Invalid)?;
+                        let ack = blocking(move || receipt(&me, &author, id, expires)).await?;
+                        let message = Message::new(peer, false, text)?;
+                        if self
+                            .vault
+                            .store_with_receipt(raw, Some(message), Some(ack.clone()))
+                            .await?
+                        {
+                            // Include fresh receipts in this encounter's return inventory.
+                            map.insert(hash(&ack), ack);
+                        }
+                    }
+                }
             }
         }
         Err(Error::Limit)
     }
 }
-async fn push(s: &mut dyn BtpSession, map: &BTreeMap<Id, Vec<u8>>) -> Result<()> {
+async fn push(s: &mut dyn BtpSession, map: &BTreeMap<Id, Vec<u8>>, vault: &Vault) -> Result<()> {
     let ids: Vec<_> = map.keys().copied().collect();
     for page in ids.chunks(PAGE) {
         s.send_stream(&encode(&page)?).await?;
         let wanted: Vec<Id> = decode(&s.recv_stream().await?)?;
         let mut allowed: BTreeSet<_> = page.iter().copied().collect();
-        for id in wanted {
+        for &id in &wanted {
             if !allowed.remove(&id) {
                 return Err(Error::Invalid);
             }
             s.send_stream(map.get(&id).ok_or(Error::Invalid)?).await?
         }
+        vault.advance(wanted, None).await?;
     }
     s.send_stream(&encode(&Vec::<Id>::new())?).await
 }
@@ -239,8 +287,14 @@ mod tests {
                 }
             }
         }
-        a.send(c.me.card().id(), "Привет".into()).await?;
+        let digest = a.send(c.me.card().id(), "Привет".into()).await?;
+        assert!(a.history().await?[0].delivery == storage::Delivery::Queued);
         meet(&a, &b).await?;
+        assert!(a.history().await?[0].delivery == storage::Delivery::Sent);
+        a.vault
+            .advance(vec![digest], Some(b.me.card().id()))
+            .await?;
+        assert!(a.history().await?[0].delivery == storage::Delivery::Sent);
         assert!(b.inbox().await?.is_empty());
         assert!(b.history().await?.is_empty());
         assert!(a.history().await?[0].outgoing);
@@ -263,6 +317,12 @@ mod tests {
         let letters = c.history().await?;
         assert_eq!(letters.len(), 1);
         assert!(!letters[0].outgoing);
+        meet(&b, &a).await?;
+        assert!(a.history().await?[0].delivery == storage::Delivery::Delivered);
+        assert_eq!(a.history().await?.len(), 1);
+        assert!(b.history().await?.is_empty());
+        meet(&a, &c).await?;
+        assert!(a.history().await?[0].delivery == storage::Delivery::Delivered);
         Ok(())
     }
     proptest::proptest! {

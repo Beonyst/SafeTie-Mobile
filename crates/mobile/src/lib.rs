@@ -161,7 +161,7 @@ async fn command(
         .into_iter()
         .map(|m| {
             json!({
-                "id":hex::encode(m.peer),"out":m.outgoing,"text":m.text,"time":m.timestamp
+                "id":hex::encode(m.peer),"out":m.outgoing,"status":m.delivery.label(),"text":m.text,"time":m.timestamp
             })
         })
         .collect::<Vec<_>>();

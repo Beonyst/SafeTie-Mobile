@@ -144,12 +144,27 @@ private Radio radio;
         startPage("SafeTie",null);
         boolean fresh=!db.exists();
         LinearLayout cover=column();
-        cover.setBackground(box(0xff163332,22));cover.setPadding(dp(22),dp(22),dp(22),dp(22));
+        cover.setBackground(box(MINT,22));cover.setPadding(dp(22),dp(22),dp(22),dp(22));
         body.addView(cover,new LinearLayout.LayoutParams(-1,-2));
-        ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.logo);
+        ImageView logo=new ImageView(this);logo.setBackground(box(accent,14));
+        logo.setImageDrawable(new android.graphics.drawable.Drawable(){
+            final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            public void draw(android.graphics.Canvas canvas){
+                android.graphics.Rect bounds=getBounds();
+                float w=bounds.width(),h=bounds.height();
+                paint.setColor(Color.WHITE);
+                paint.setStrokeWidth(w*.10f);
+                canvas.drawLine(.32f*w,.59f*h,.68f*w,.41f*h,paint);
+                canvas.drawCircle(.32f*w,.59f*h,.14f*w,paint);
+                canvas.drawCircle(.68f*w,.41f*h,.14f*w,paint);
+            }
+            public void setAlpha(int alpha){paint.setAlpha(alpha);}
+            public void setColorFilter(android.graphics.ColorFilter filter){paint.setColorFilter(filter);}
+            public int getOpacity(){return android.graphics.PixelFormat.TRANSLUCENT;}
+        });
         cover.addView(logo,dp(52),dp(52));
-        text(cover,"На связи без интернета",23,Color.WHITE);
-        text(cover,"Личный профиль и переписка хранятся на телефоне.",15,0xffc8f6d8);
+        text(cover,"На связи без интернета",23,TEAL);
+        text(cover,"Личный профиль и переписка хранятся на телефоне.",15,INK);
         text(body,fresh?"Создать профиль":"Открыть профиль",23,INK);
         EditText name=fresh?input(body,"Ваше имя",false):null;
         EditText pass=input(body,"Пароль",true);
@@ -274,7 +289,7 @@ private Radio radio;
             lp.setMargins(out?dp(42):0,dp(6),out?0:dp(42),0);lp.gravity=out?Gravity.END:Gravity.START;
             body.addView(bubble,lp);
             text(bubble,m.optString("text"),17,INK);
-            text(bubble,(out?"В очереди · ":"")+fmt.format(new Date(m.optLong("time"))),12,MUTED);
+            text(bubble,(out?m.optString("status")+" · ":"")+fmt.format(new Date(m.optLong("time"))),12,MUTED);
         }
         button(body,"Данные контакта",false,()->new AlertDialog.Builder(this)
             .setTitle(card.optString("name")).setMessage(fingerprint(card)+"\n\nУдаление контакта не отзывает уже переданные письма.")
