@@ -75,7 +75,7 @@ public final class Bridge {
         byte[] pixels=new byte[side*side];
         for(int y=0;y<side;y++)for(int x=0;x<side;x++)pixels[y*side+x]=(byte)image.getRGB(x,y);
         if(!id.equals(field(frame(pixels,side),"id")))throw new AssertionError("camera");
-        if(!run("arrivals","","","",null).equals("{\"count\":0}"))throw new AssertionError("baseline");
+        if(!run("arrivals","","","",null).equals("{\"chats\":[]}"))throw new AssertionError("baseline");
         String code="010203040506070809ABCDEF";
         String route=dial?"01:23:45:67:89:AB":"";
         run("auto","",code,route,stream);
@@ -95,7 +95,7 @@ public final class Bridge {
         String history=run("list","","","",null);
         if(!history.contains("from-"+other)||!history.contains("from-"+local))throw new AssertionError("history");
         run("auto",dial?id:"","",route,stream);
-        if(!run("arrivals","","","",null).equals("{\"count\":1}"))throw new AssertionError("duplicate or missing arrival");
+        if(!run("arrivals","","","",null).equals("{\"chats\":[\""+id+"\"]}"))throw new AssertionError("duplicate or missing arrival");
         String confirmed=run("list","","","",null);
         if(!confirmed.contains("\"status\":\"Доставлено\""))throw new AssertionError("receipt");
         String receipt=run("changes",revision,"","",null);

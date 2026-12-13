@@ -17,13 +17,17 @@ public final class SyncService extends Service {
     static final ExecutorService WORK=Executors.newSingleThreadExecutor(
         r -> new Thread(null,r,"SafeTie",8*1024*1024));
     private static Radio active;
-    private static Runnable visible;
+    private static MainActivity visible;
     private static boolean requested;
     private static int epoch;
-    private static long seen;
+    private static final String OPEN_CHAT="org.safetie.app.OPEN_CHAT.";
 
-    static void attach(Runnable callback){visible=callback;}
-    static void detach(Runnable callback){if(visible==callback)visible=null;}
+    static void attach(MainActivity activity){
+        visible=activity;
+        // Remove the untagged, non-routable notification from older versions.
+        activity.getSystemService(NotificationManager.class).cancel(INBOX);
+    }
+    static void detach(MainActivity activity){if(visible==activity)visible=null;}
     static boolean keeping(){return requested && active!=null;}
     static Radio connect(Context context,BluetoothAdapter adapter,JSONArray contacts){
         Context app=context.getApplicationContext();
@@ -31,14 +35,11 @@ public final class SyncService extends Service {
             final int token=++epoch;
             active=new Radio(adapter,()->WORK.execute(()->{
                 try{
-                    long count=Bridge.run("arrivals","","").getLong("count");
+                    JSONArray chats=Bridge.run("arrivals","","").getJSONArray("chats");
                     MAIN.post(()->{
                         if(token!=epoch)return;
-                        if(count>seen){
-                            seen=count;
-                            notifyMessage(app);
-                        }
-                        if(visible!=null)visible.run();
+                        for(int i=0;i<chats.length();i++)notifyMessage(app,chats.optString(i));
+                        if(visible!=null)visible.refresh();
                     });
                 }catch(Exception ignored){ /* Profile already closed. */ }
             }));
@@ -63,8 +64,10 @@ public final class SyncService extends Service {
         if(active!=null)active.close();
         active=null;
         if(logout){
-            seen=0;
-            context.getSystemService(NotificationManager.class).cancel(INBOX);
+            NotificationManager manager=context.getSystemService(NotificationManager.class);
+            for(android.service.notification.StatusBarNotification n:manager.getActiveNotifications()){
+                if(n.getId()==INBOX)manager.cancel(n.getTag(),INBOX);
+            }
             WORK.execute(()->{try{Bridge.run("lock","","");}catch(Exception ignored){}});
         }
     }
@@ -73,19 +76,31 @@ public final class SyncService extends Service {
         Toast.makeText(context,"Фоновый обмен недоступен. Проверьте разрешения Bluetooth.",Toast.LENGTH_LONG).show();
         if(visible==null)disconnect(context,true);
     }
-    private static Notification.Builder card(Context c,String channel){
+    static void read(Context context,String chat){
+        context.getSystemService(NotificationManager.class).cancel(chat,INBOX);
+    }
+    static String target(Intent intent){
+        String action=intent.getAction();
+        if(action==null||!action.startsWith(OPEN_CHAT))return null;
+        String id=action.substring(OPEN_CHAT.length());
+        return id.matches("[0-9a-f]{64}")?id:null;
+    }
+    private static Notification.Builder card(Context c,String channel,String chat){
         Intent launch=new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        // Intent extras do not distinguish PendingIntents. Use one action per chat.
+        if(chat!=null)launch.setAction(OPEN_CHAT+chat);
         PendingIntent open=PendingIntent.getActivity(c,0,launch,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         return new Notification.Builder(c,channel).setSmallIcon(R.drawable.notify)
             .setContentIntent(open).setVisibility(Notification.VISIBILITY_PRIVATE);
     }
-    private static void notifyMessage(Context app){
+    static void notifyMessage(Context app,String chat){
+        if(visible!=null&&visible.reading(chat))return;
         if(Build.VERSION.SDK_INT>=33 && app.checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=PackageManager.PERMISSION_GRANTED)return;
         NotificationManager manager=app.getSystemService(NotificationManager.class);
         try{
             manager.createNotificationChannel(new NotificationChannel(MESSAGES,"Новые сообщения",NotificationManager.IMPORTANCE_DEFAULT));
-            manager.notify(INBOX,card(app,MESSAGES).setContentTitle("SafeTie")
-                .setContentText("Новое сообщение").setCategory(Notification.CATEGORY_MESSAGE).setAutoCancel(true).build());
+            manager.notify(chat,INBOX,card(app,MESSAGES,chat).setContentTitle("SafeTie")
+                .setContentText("Новое сообщение").setCategory(Notification.CATEGORY_MESSAGE).setOnlyAlertOnce(true).build());
         }catch(SecurityException ignored){ /* Notification permission revoked. */ }
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
@@ -94,7 +109,7 @@ public final class SyncService extends Service {
         try{
             getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel(STATUS,"Фоновый обмен",NotificationManager.IMPORTANCE_LOW));
-            startForeground(RUNNING,card(this,STATUS).setContentTitle("SafeTie")
+            startForeground(RUNNING,card(this,STATUS,null).setContentTitle("SafeTie")
                 .setContentText("Обмен по Bluetooth включён").setOngoing(true)
                 .setCategory(Notification.CATEGORY_SERVICE).build());
         }catch(RuntimeException e){failed(this);stopSelf(startId);return START_NOT_STICKY;}

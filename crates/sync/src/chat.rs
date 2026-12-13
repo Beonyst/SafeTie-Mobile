@@ -88,6 +88,34 @@ fn valid_file(name: &str) -> bool {
         && !name.contains(['/', '\\', ':'])
         && !name.chars().any(char::is_control)
 }
+fn valid_part(me: Id, author: Id, peer: Id, encoded: &str) -> Option<Part> {
+    let part = decode::<Part>(&Base64::decode_vec(encoded).ok()?).ok()?;
+    let Part { meta, index, bytes } = &part;
+    if meta.size > MAX_FILE
+        || (meta.file.is_none() && meta.size > 4096)
+        || meta.file.as_deref().is_some_and(|n| !valid_file(n))
+        || *index >= meta.size.div_ceil(PART).max(1)
+        || bytes.len() != (meta.size - index * PART).min(PART)
+        || meta
+            .room
+            .as_ref()
+            .is_some_and(|r| !r.valid(me, author) || !r.members.contains(&peer))
+    {
+        return None;
+    }
+    Some(part)
+}
+/// Route by the authenticated author or the same validated room as the timeline.
+/// The Bluetooth peer may only be forwarding this envelope.
+pub(super) fn incoming_chat(me: Id, author: Id, text: &str) -> Option<Id> {
+    let Some(encoded) = text.strip_prefix(PREFIX) else {
+        return Some(author);
+    };
+    match valid_part(me, author, author, encoded)?.meta.room {
+        Some(room) => room.id().ok(),
+        None => Some(author),
+    }
+}
 fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
     let mut result = Timeline::default();
     let mut collected = BTreeMap::new();
@@ -108,24 +136,10 @@ fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
             result.items.push(Arc::new(item));
             continue;
         };
-        let Ok(raw) = Base64::decode_vec(encoded) else {
+        let Some(Part { meta, index, bytes }) = valid_part(me, author, m.peer, encoded) else {
             continue;
         };
-        let Ok(Part { meta, index, bytes }) = decode::<Part>(&raw) else {
-            continue;
-        };
-        if meta.size > MAX_FILE
-            || (meta.file.is_none() && meta.size > 4096)
-            || meta.file.as_deref().is_some_and(|n| !valid_file(n))
-            || index >= meta.size.div_ceil(PART).max(1)
-            || bytes.len() != (meta.size - index * PART).min(PART)
-        {
-            continue;
-        }
         if let Some(room) = &meta.room {
-            if !room.valid(me, author) || !room.members.contains(&m.peer) {
-                continue;
-            }
             item.peer = room.id()?;
             result.rooms.insert(item.peer, room.clone());
         }

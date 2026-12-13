@@ -118,7 +118,15 @@ async fn command(
     };
     match op {
         "unlock" | "list" | "changes" => {}
-        "arrivals" => return Ok(json!({"count":user.node.arrivals()})),
+        "arrivals" => {
+            let chats: Vec<_> = user
+                .node
+                .take_arrivals()
+                .into_iter()
+                .map(hex::encode)
+                .collect();
+            return Ok(json!({"chats":chats}));
+        }
         "invite" => return Ok(json!({"code":sync::meeting::code()?})),
         "qr" => {
             user.me.card().render(a.as_ref())?;

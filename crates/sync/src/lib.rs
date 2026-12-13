@@ -6,10 +6,7 @@ use identity::{Card, ContactStore, Id, Identity};
 use protocol_btp::BtpSession;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use storage::{Message, Vault};
 const WEEK: u64 = 604800;
 const PAGE: usize = 128;
@@ -120,7 +117,7 @@ fn unpack(me: &Identity, e: Envelope, contacts: &[Card]) -> Result<Payload> {
 #[derive(Clone)]
 pub struct Node {
     cache: std::sync::Arc<tokio::sync::Mutex<chat::Cache>>,
-    arrivals: Arc<AtomicU64>,
+    arrivals: Arc<Mutex<BTreeSet<Id>>>,
     vault: Vault,
     me: Identity,
 }
@@ -131,12 +128,12 @@ impl Node {
             vault,
             me,
             cache: Default::default(),
-            arrivals: Arc::new(AtomicU64::new(0)),
+            arrivals: Default::default(),
         }
     }
-    /// Count new incoming letters committed during this unlocked session.
-    pub fn arrivals(&self) -> u64 {
-        self.arrivals.load(Ordering::Relaxed)
+    /// One notification per conversation per batch, even for multipart files.
+    pub fn take_arrivals(&self) -> BTreeSet<Id> {
+        std::mem::take(&mut *self.arrivals.lock().unwrap_or_else(|e| e.into_inner()))
     }
     /// Encrypt and sign for a pinned destination before persisting.
     pub async fn send(&self, id: Id, text: String) -> Result<Id> {
@@ -233,13 +230,19 @@ impl Node {
                         let me = self.me.clone();
                         let author = self.vault.find(peer).await?.ok_or(Error::Invalid)?;
                         let ack = blocking(move || receipt(&me, &author, id, expires)).await?;
+                        let chat = chat::incoming_chat(self.me.card().id(), peer, &text);
                         let message = Message::new(peer, false, text)?;
                         if self
                             .vault
                             .store_with_receipt(raw, Some(message), Some(ack.clone()))
                             .await?
                         {
-                            self.arrivals.fetch_add(1, Ordering::Relaxed);
+                            if let Some(chat) = chat {
+                                self.arrivals
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(chat);
+                            }
                             // Include fresh receipts in this encounter's return inventory.
                             map.insert(hash(&ack), ack);
                         }
@@ -308,6 +311,7 @@ mod tests {
             .await?;
         assert!(a.history().await?[0].delivery == storage::Delivery::Sent);
         assert!(b.inbox().await?.is_empty());
+        assert!(b.take_arrivals().is_empty());
         assert!(b.history().await?.is_empty());
         assert!(a.history().await?[0].outgoing);
         let raw = b.vault.chunks().await?.pop().ok_or(Error::Invalid)?;
@@ -326,6 +330,8 @@ mod tests {
             c.inbox().await?,
             vec![(a.me.card().id(), "Привет".to_string())]
         );
+        assert_eq!(c.take_arrivals(), BTreeSet::from([a.me.card().id()]));
+        assert!(c.take_arrivals().is_empty());
         let letters = c.history().await?;
         assert_eq!(letters.len(), 1);
         assert!(!letters[0].outgoing);
@@ -393,8 +399,11 @@ mod tests {
             .await?;
         assert_eq!(a.timeline().await?.items.len(), 2);
         meet(&a, &b).await?;
+        assert_eq!(b.take_arrivals(), BTreeSet::from([room]));
+        assert!(a.take_arrivals().is_empty());
         b.post(room, None, "Ответ".as_bytes().to_vec()).await?;
         meet(&b, &c).await?;
+        assert_eq!(c.take_arrivals(), BTreeSet::from([room]));
         let t = c.timeline().await?;
         assert_eq!(t.rooms[&room].name, "Группа");
         assert_eq!(t.items.len(), 3);

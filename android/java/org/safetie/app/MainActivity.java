@@ -40,7 +40,8 @@ public final class MainActivity extends Activity {
     }
     private static final ExecutorService WORK=SyncService.WORK;
     private static final int ALERTS=16;
-    private final Runnable observer=this::refresh;
+    private String pendingChat;
+    private boolean resumed;
     private boolean started;
     // All launcher aliases share the original preview application's preferences.
     private SharedPreferences preferences(){
@@ -71,7 +72,57 @@ public final class MainActivity extends Activity {
             return i;
         });
         setContentView(root);
+        if(state!=null)pendingChat=state.getString("pendingChat");
+        else if((getIntent().getFlags()&Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)==0)
+            pendingChat=SyncService.target(getIntent());
         login();
+    }
+    @Override protected void onSaveInstanceState(Bundle out){
+        super.onSaveInstanceState(out);
+        out.putString("pendingChat",pendingChat);
+    }
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);
+        String target=SyncService.target(intent);
+        if(target==null)return;
+        pendingChat=target;
+        if(data!=null)refresh();
+    }
+    private void unlocked(JSONObject snapshot){
+        data=snapshot;
+        if(!openPendingChat())contacts();
+        startRadio();
+    }
+    // Consume only after authentication and a fresh snapshot, including new groups.
+    private boolean openPendingChat(){
+        if(pendingChat==null||data==null||busy)return false;
+        String target=pendingChat;
+        pendingChat=null;
+        JSONArray list=data.optJSONArray("contacts");
+        for(int i=0;i<list.length();i++){
+            JSONObject card=list.optJSONObject(i);
+            if(!target.equals(card.optString("id")))continue;
+            adding=false;
+            showingProfile=false;
+            if(radio!=null)radio.cancelInvite();
+            chat(card);
+            return true;
+        }
+        SyncService.read(this,target);
+        toast("Чат больше недоступен");
+        contacts();
+        return true;
+    }
+    boolean reading(String id){
+        return resumed&&hasWindowFocus()&&data!=null&&id!=null&&id.equals(current)
+            &&scroll.isLaidOut()&&!scroll.canScrollVertically(1);
+    }
+    private void readIfVisible(){
+        if(reading(current))SyncService.read(this,current);
+    }
+    @Override public void onWindowFocusChanged(boolean focused){
+        super.onWindowFocusChanged(focused);
+        if(focused)readIfVisible();
     }
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     private LinearLayout column(){
@@ -174,7 +225,7 @@ public final class MainActivity extends Activity {
                             }
                             request(()->BiometricLogin.finish(this,db,enroll,authenticated),v->{
                                 if(enroll)profileIfOpen();
-                                else{data=v;contacts();startRadio();}
+                                else unlocked(v);
                             },"Биометрический ключ недоступен. Войдите по паролю и подключите биометрию заново.");
                         });
                     }catch(RuntimeException failure){biometricError(signal);}
@@ -228,7 +279,7 @@ public final class MainActivity extends Activity {
             if(fresh&&(n.isEmpty()||n.getBytes(StandardCharsets.UTF_8).length>64||n.chars().anyMatch(Character::isISOControl))){toast("Введите имя длиной до 64 байтов");return;}
             if(pw.getBytes(StandardCharsets.UTF_8).length<12||(fresh&&!pw.contentEquals(confirm.getText()))){toast("Проверьте длину и повтор пароля");return;}
             pass.setText("");if(fresh)confirm.setText("");
-            request(()->Bridge.run("unlock",db.getPath(),pw,n,null),v->{data=v;contacts();startRadio();},"Не удалось открыть профиль. Проверьте пароль.");
+            request(()->Bridge.run("unlock",db.getPath(),pw,n,null),this::unlocked,"Не удалось открыть профиль. Проверьте пароль.");
         });
         if(!fresh&&BiometricLogin.enabled(this))
             button(body,"Войти по биометрии",false,()->authenticate(false));
@@ -413,6 +464,9 @@ public final class MainActivity extends Activity {
         current=card.optString("id");
         String id=current;
         startPage(card.optString("name"),this::contacts);
+        scroll.setOnScrollChangeListener((view,x,y,oldX,oldY)->{
+            if(view==scroll&&y>oldY)readIfVisible();
+        });
         pageTitle.setTextColor(TEAL);
         pageTitle.setOnClickListener(v->details(card));
         text(body,"Автообмен по Bluetooth  ·  7 дней",14,MUTED);
@@ -505,6 +559,7 @@ public final class MainActivity extends Activity {
                     if(bottom)viewport.scrollTo(0,content.getHeight());
                     else if(retained!=null&&retained.getParent()==content)
                         viewport.scrollTo(0,retained.getTop()-offset);
+                    readIfVisible();
                 }
                 return true;
             }
@@ -654,7 +709,7 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},ALERTS);
         }
     }
-    private void refresh(){
+    void refresh(){
         if(data==null)return;
         if(busy){root.postDelayed(this::refresh,500);return;}
         JSONObject base=data;
@@ -666,9 +721,10 @@ public final class MainActivity extends Activity {
                     if(epoch!=generation||data==null)return;
                     if(busy){root.postDelayed(this::refresh,500);return;}
                     if(data!=base){refresh();return;}
-                    if(v==base)return;
+                    if(v==base){openPendingChat();return;}
                     boolean joined=v.optJSONArray("contacts").length()>data.optJSONArray("contacts").length();
                     data=v;if(radio!=null)radio.update(v.optJSONArray("contacts"));
+                    if(openPendingChat())return;
                     if(current==null&&joined){toast("Контакт добавлен");contacts();return;}
                     if(current!=null){
                         JSONArray list=data.optJSONArray("contacts");
@@ -849,15 +905,21 @@ public final class MainActivity extends Activity {
         File cached=qr;
         WORK.execute(()->cached.delete());
     }
-    private void lock(){ResumeReceiver.forget(this);clear();login();}
+    private void lock(){pendingChat=null;ResumeReceiver.forget(this);clear();login();}
     private void hideProfile(){clear(SyncService.keeping());login();}
     @Override protected void onStart(){
         super.onStart();
         started=true;
-        SyncService.attach(observer);
+        SyncService.attach(this);
         if(data!=null){startRadio();refresh();}
     }
+    @Override protected void onResume(){
+        super.onResume();
+        resumed=true;
+        readIfVisible();
+    }
     @Override protected void onPause(){
+        resumed=false;
         if(scanner!=null)addContact();
         super.onPause();
     }
@@ -865,7 +927,7 @@ public final class MainActivity extends Activity {
         super.onStop();
         cancelBiometric();
         started=false;
-        SyncService.detach(observer);
+        SyncService.detach(this);
         if(!external && (data!=null||busy) && preferences().getBoolean("lockOnStop",true)){
             hideProfile();
         }else if(!SyncService.keeping() && radio!=null){
