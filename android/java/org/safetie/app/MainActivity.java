@@ -90,6 +90,10 @@ public final class MainActivity extends Activity {
         GradientDrawable d=new GradientDrawable();
         d.setColor(color);d.setCornerRadius(dp(radius));return d;
     }
+    private TextView pageTitle;
+    private static final int ATTACH=31,EXPORT_FILE=32;
+    private String filePeer;
+    private JSONObject exporting;
     private TextView text(LinearLayout p,String value,int size,int color){
         TextView t=new TextView(this);
         t.setText(value);t.setTextColor(color);t.setTextSize(size);t.setPadding(0,dp(5),0,dp(5));
@@ -121,6 +125,7 @@ public final class MainActivity extends Activity {
         LinearLayout top=row(root);top.setPadding(dp(14),dp(6),dp(14),dp(6));
         if(back!=null)button(top,"‹",false,back).setMinWidth(dp(46));
         TextView heading=text(top,"  "+title,22,INK);
+        pageTitle=heading;
         heading.setLayoutParams(weight());heading.setSingleLine(true);heading.setEllipsize(TextUtils.TruncateAt.END);
         if(data!=null)button(top,"Закрыть",false,this::hideProfile);
         scroll=new ScrollView(this);
@@ -190,6 +195,7 @@ public final class MainActivity extends Activity {
         text(body,data.optJSONObject("me").optString("name"),22,INK);
         navigation(0);
         text(body,"Диалоги",22,INK);
+        button(body,"+ Создать чат",false,this::createGroup);
         JSONArray list=data.optJSONArray("contacts");
         if(list.length()==0){
             text(body,"Познакомьтесь лично",19,TEAL);
@@ -205,11 +211,38 @@ public final class MainActivity extends Activity {
                 if(id.equals(m.optString("id"))){preview=(m.optBoolean("out")?"Вы: ":"")+m.optString("text");break;}
             }
             LinearLayout item=column();item.setPadding(dp(16),dp(9),dp(16),dp(9));item.setBackground(box(WHITE,16));
-            text(item,c.optString("name"),19,INK).setTypeface(Typeface.DEFAULT_BOLD);
+            text(item,(c.has("members")?"Чат · ":"")+c.optString("name"),19,INK).setTypeface(Typeface.DEFAULT_BOLD);
             TextView subtitle=text(item,preview,15,MUTED);subtitle.setMaxLines(1);subtitle.setEllipsize(TextUtils.TruncateAt.END);
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.bottomMargin=dp(8);body.addView(item,lp);
             item.setOnClickListener(v->{if(!busy)chat(c);});
         }
+    }
+    private void createGroup(){
+        adding=true;current=null;
+        startPage("Создать чат",this::contacts);
+        EditText title=input(body,"Название чата",false);
+        text(body,"Выберите от 2 до 5 контактов. Для ответов всем участникам нужно добавить друг друга.",15,MUTED);
+        Set<String> selected=new LinkedHashSet<>();
+        JSONArray list=data.optJSONArray("contacts");
+        for(int i=0;i<list.length();i++){
+            JSONObject card=list.optJSONObject(i);
+            if(card.has("members"))continue;
+            CheckBox check=new CheckBox(this);
+            check.setText(card.optString("name"));check.setTextColor(INK);check.setMinHeight(dp(48));
+            check.setOnCheckedChangeListener((btn,on)->{
+                if(on&&selected.size()>=5){btn.setChecked(false);toast("Максимум 5 контактов");return;}
+                if(on)selected.add(card.optString("id"));else selected.remove(card.optString("id"));
+            });
+            body.addView(check,-1,-2);
+        }
+        button(body,"Создать чат",true,()->{
+            String name=title.getText().toString().trim();
+            if(selected.size()<2||name.isEmpty()||name.getBytes(StandardCharsets.UTF_8).length>80){
+                toast("Укажите название до 80 байт и выберите хотя бы два контакта.");return;
+            }
+            String ids=TextUtils.join(",",selected);
+            request(()->Bridge.run("group",name,ids),v->{data=v;contacts();},"Не удалось создать чат");
+        });
     }
     private String fingerprint(JSONObject card){return card.optString("print").replaceAll("(.{8})(?!$)","$1 ");}
     private void myCode(){
@@ -268,7 +301,37 @@ public final class MainActivity extends Activity {
         external=false;
         if(data==null||status!=RESULT_OK||intent==null||intent.getData()==null)return;
         Uri uri=intent.getData();
-        if(requestCode==SAVE){
+        if(requestCode==ATTACH){
+            String peer=filePeer;
+            if(peer==null||!peer.equals(current))return;
+            String name="attachment.bin";
+            try(android.database.Cursor cursor=getContentResolver().query(uri,new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){
+                if(cursor!=null&&cursor.moveToFirst()&&!cursor.isNull(0))name=cursor.getString(0);
+            }catch(RuntimeException ignored){}
+            final String filename=name;
+            new AlertDialog.Builder(this).setTitle("Отправить файл?").setMessage(filename+" · до 128 КиБ")
+                .setNegativeButton("Отмена",null).setPositiveButton("Отправить",(d,i)->{
+                    if(data==null||!peer.equals(current))return;
+                    request(()->{
+                        try(InputStream in=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){
+                            byte[] buffer=new byte[8192];int n;
+                            while((n=in.read(buffer))!=-1){
+                                if(out.size()+n>131072)throw new IOException();
+                                out.write(buffer,0,n);
+                            }
+                            return Bridge.run("file",peer,filename,android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP),null);
+                        }
+                    },v->{data=v;openChat(peer);},"Не удалось отправить файл. Проверьте размер, очередь и контакты.");
+                }).show();
+        }else if(requestCode==EXPORT_FILE && exporting!=null){
+            JSONObject file=exporting;exporting=null;
+            request(()->{
+                try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
+                    out.write(android.util.Base64.decode(file.getString("bytes"),android.util.Base64.DEFAULT));
+                }
+                return new JSONObject();
+            },v->toast("Файл сохранён"),"Ошибка сохранения");
+        }else if(requestCode==SAVE){
             request(()->{
                 try(InputStream in=new FileInputStream(qr);OutputStream out=getContentResolver().openOutputStream(uri)){
                     byte[] buf=new byte[8192];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);
@@ -279,10 +342,36 @@ public final class MainActivity extends Activity {
             request(()->scan(uri),this::confirmCard,"Не удалось распознать код. Используйте PNG или чёткий снимок одного QR до 4096 × 4096.");
         }
     }
+    private void openChat(String id){
+        JSONArray list=data.optJSONArray("contacts");
+        for(int i=0;i<list.length();i++){
+            JSONObject c=list.optJSONObject(i);
+            if(id.equals(c.optString("id"))){chat(c);return;}
+        }
+        contacts();
+    }
+    private void details(JSONObject card){
+        AlertDialog.Builder dialog=new AlertDialog.Builder(this).setTitle(card.optString("name")).setNegativeButton("Назад",null);
+        if(card.has("members")){
+            JSONArray people=card.optJSONArray("members");
+            StringBuilder names=new StringBuilder("Участники");
+            for(int i=0;i<people.length();i++)names.append("\n").append(people.optString(i));
+            dialog.setMessage(names);
+        }else{
+            String id=card.optString("id");
+            dialog.setMessage(fingerprint(card)+"\n\nУдаление контакта не отзывает уже переданные письма.")
+                .setPositiveButton("Удалить контакт",(d,i)->{
+                    if(data!=null)request(()->Bridge.run("remove",id,""),v->{drafts.remove(id);data=v;contacts();},"Ошибка удаления");
+                });
+        }
+        dialog.show();
+    }
     private void chat(JSONObject card){
         current=card.optString("id");
         String id=current;
         startPage(card.optString("name"),this::contacts);
+        pageTitle.setTextColor(TEAL);
+        pageTitle.setOnClickListener(v->details(card));
         text(body,"Автообмен по Bluetooth  ·  7 дней",14,MUTED);
         JSONArray history=data.optJSONArray("history");
         DateFormat fmt=DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT);
@@ -295,14 +384,20 @@ public final class MainActivity extends Activity {
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);
             lp.setMargins(out?dp(42):0,dp(6),out?0:dp(42),0);lp.gravity=out?Gravity.END:Gravity.START;
             body.addView(bubble,lp);
+            if(!out&&card.has("members"))text(bubble,m.optString("author"),14,TEAL);
             text(bubble,m.optString("text"),17,INK);
+            if(m.has("file"))button(bubble,"Сохранить файл",false,()->{
+                exporting=m;external=true;
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/octet-stream")
+                    .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,m.optString("file")),EXPORT_FILE);
+            });
             text(bubble,(out?m.optString("status")+" · ":"")+fmt.format(new Date(m.optLong("time"))),12,MUTED);
         }
-        button(body,"Данные контакта",false,()->new AlertDialog.Builder(this)
-            .setTitle(card.optString("name")).setMessage(fingerprint(card)+"\n\nУдаление контакта не отзывает уже переданные письма.")
-            .setNegativeButton("Назад",null).setPositiveButton("Удалить контакт",(d,i)->
-                request(()->Bridge.run("remove",id,""),v->{drafts.remove(id);data=v;contacts();},"Ошибка удаления")).show());
         LinearLayout bar=row(root);bar.setPadding(dp(12),dp(6),dp(12),dp(10));
+        button(bar,"+",false,()->{
+            external=true;filePeer=id;
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),ATTACH);
+        }).setContentDescription("Прикрепить файл до 128 КиБ");
         EditText draft=input(bar,"Сообщение",false);
         draft.setLayoutParams(weight());draft.setText(drafts.getOrDefault(id,""));
         draft.addTextChangedListener(new TextWatcher(){
@@ -325,6 +420,7 @@ public final class MainActivity extends Activity {
         return on?"При возвращении потребуется пароль.":"Профиль останется открытым, пока Android сохраняет приложение в памяти.";
     }
     private boolean showingProfile;
+    private void profileIfOpen(){if(data!=null&&showingProfile)profile();}
     private void profile(){
         adding=false;showingProfile=true;
         startPage("Профиль",null);
@@ -367,8 +463,35 @@ public final class MainActivity extends Activity {
         text(sync,"После закрытия окна сообщения продолжат приходить и отправляться. При автоблокировке служба сохраняет доступ к переписке. Для полной остановки выйдите из профиля.",15,MUTED);
         backgroundSwitch.setOnCheckedChangeListener((b,on)->{
             preferences().edit().putBoolean("background",on).apply();
-            if(on)startRadio();else SyncService.background(this,false);
+            if(on)startRadio();else{
+                ResumeReceiver.forget(this);
+                SyncService.background(this,false);
+            }
+            profile();
         });
+        if(background()){
+            Switch resume=new Switch(this);
+            resume.setText("Восстанавливать обмен после перезапуска");
+            resume.setTextSize(16);resume.setTextColor(INK);resume.setMinHeight(dp(48));
+            resume.setChecked(ResumeReceiver.enabled(this));sync.addView(resume,-1,-2);
+            text(sync,"Телефон сможет открыть хранилище для обмена без ввода пароля после перезапуска процесса или телефона. Ключ защищён Android Keystore. Вход в интерфейс по-прежнему требует пароль.",14,MUTED);
+            resume.setOnCheckedChangeListener((btn,on)->{
+                if(busy){profile();return;}
+                if(!on){
+                    ResumeReceiver.forget(this);
+                    SyncService.background(this,false);
+                    startRadio();
+                    return;
+                }
+                btn.setEnabled(false);
+                request(()->{
+                    try{ResumeReceiver.enable(this);return new JSONObject();}
+                    catch(Exception failure){runOnUiThread(this::profileIfOpen);throw failure;}
+                },v->{
+                    SyncService.background(this,false);startRadio();profileIfOpen();
+                },"Не удалось включить восстановление обмена");
+            });
+        }
         button(sync,"Настроить уведомления",false,()->{
             Intent settings=new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName());
@@ -379,7 +502,7 @@ public final class MainActivity extends Activity {
             .setTitle("Удалить профиль с телефона?")
             .setMessage("Будут удалены ключи, контакты, история и очередь. Восстановление невозможно. Сохранённые отдельно PNG останутся.")
             .setNegativeButton("Отмена",null).setPositiveButton("Удалить навсегда",(d,i)->{
-                clear();root.removeAllViews();
+                ResumeReceiver.forget(this);clear();root.removeAllViews();
                 WORK.execute(()->{
                     boolean ok=!db.exists()||db.delete();
                     if(ok)preferences().edit().clear().apply();
@@ -609,6 +732,7 @@ public final class MainActivity extends Activity {
     }
     private void clear(){clear(false);}
     private void clear(boolean keep){
+        exporting=null;filePeer=null;
         generation++;busy=false;stopSearch();adding=false;showingProfile=false;
         if(scanner!=null){scanner.close();scanner=null;}
         if(radio!=null)radio.cancelInvite();
@@ -618,7 +742,7 @@ public final class MainActivity extends Activity {
         File cached=qr;
         WORK.execute(()->cached.delete());
     }
-    private void lock(){clear();login();}
+    private void lock(){ResumeReceiver.forget(this);clear();login();}
     private void hideProfile(){clear(SyncService.keeping());login();}
     @Override protected void onStart(){
         super.onStart();

@@ -119,6 +119,27 @@ impl Vault {
         .await
     }
 
+    /// Pass the session key to Android Keystore for opt-in device-bound recovery.
+    pub fn session_key(&self) -> &[u8] {
+        &self.key[..]
+    }
+    /// Restore only an existing vault with a key unwrapped by the device.
+    pub async fn resume(path: PathBuf, key: SharedSecret) -> Result<Self> {
+        blocking(move || {
+            let database = db(Database::open(path))?;
+            {
+                let read = db(database.begin_read())?;
+                let meta = db(read.open_table(META))?;
+                let auth = db(meta.get(b"auth".as_slice()))?.ok_or(Error::Storage)?;
+                open(&key, b"auth", auth.value().get(16..).ok_or(Error::Storage)?)?;
+            }
+            Ok(Self {
+                db: Arc::new(database),
+                key,
+            })
+        })
+        .await
+    }
     /// Verify the password again while background sync owns the open database.
     pub async fn verify_password(&self, password: Zeroizing<String>) -> Result<()> {
         let this = self.clone();
@@ -295,6 +316,30 @@ impl Vault {
                 db(history.insert(&id[..], value.as_slice()))?;
             }
             Ok(true)
+        })
+        .await
+    }
+    /// Queue every part for every recipient or roll back the whole send.
+    pub async fn enqueue(&self, batch: Vec<(Vec<u8>, Message)>) -> Result<()> {
+        self.write(move |tx, key| {
+            let mut chunks = db(tx.open_table(CHUNKS))?;
+            let mut history = db(tx.open_table(HISTORY))?;
+            if db(chunks.len())? + batch.len() as u64 > 1024 {
+                return Err(Error::Limit);
+            }
+            let ck = derive(&key[..], b"chunks")?;
+            let hk = derive(&key[..], b"history")?;
+            for (raw, m) in batch {
+                if raw.len() > 8000 || !m.outgoing {
+                    return Err(Error::Invalid);
+                }
+                let idx = derive(&key[..], &crypto::hash(&raw))?;
+                let data = seal(&ck, &idx[..], &raw)?;
+                let row = seal(&hk, &idx[..], &encode(&(&m, m.delivery))?)?;
+                db(chunks.insert(&idx[..], data.as_slice()))?;
+                db(history.insert(&idx[..], row.as_slice()))?;
+            }
+            Ok(())
         })
         .await
     }

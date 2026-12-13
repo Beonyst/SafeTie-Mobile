@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 //! JNI boundary. One serialized account, all calls originate on the app worker.
+use base64ct::{Base64, Encoding};
 use crypto::{Error, Result, blocking};
 use identity::{Card, ContactStore, Id, Identity};
 use jni::{
@@ -97,7 +98,7 @@ async fn command(
         let init = if c.is_empty() {
             None
         } else {
-            Some((c, crypto::random()?))
+            Some((c.clone(), crypto::random()?))
         };
         let me = v.identity(init).await?;
         let node = Node::new(v.clone(), me.clone());
@@ -135,7 +136,19 @@ async fn command(
         }
         "remove" => user.v.remove(id()?).await?,
         "send" => {
-            user.node.send(id()?, b).await?;
+            user.node.post(id()?, None, b.into_bytes()).await?;
+        }
+        "file" => {
+            user.node
+                .post(id()?, Some(b), Base64::decode_vec(&c).map_err(failed)?)
+                .await?;
+        }
+        "group" => {
+            let members = b
+                .split(',')
+                .map(|v| hex::decode(v).map_err(failed)?.try_into().map_err(failed))
+                .collect::<Result<Vec<Id>>>()?;
+            user.node.create_room(a.clone(), members).await?;
         }
         "uuid" | "sync" => {
             let peer = user.v.find(id()?).await?.ok_or(Error::Invalid)?;
@@ -163,18 +176,81 @@ async fn command(
         item["route"] = json!(user.v.route(card.id()).await?.unwrap_or_default());
         contacts.push(item);
     }
-    let history = user
-        .node
-        .history()
-        .await?
-        .into_iter()
-        .map(|m| {
-            json!({
-                "id":hex::encode(m.peer),"out":m.outgoing,"status":m.delivery.label(),"text":m.text,"time":m.timestamp
-            })
-        })
-        .collect::<Vec<_>>();
+    let timeline = user.node.timeline().await?;
+    let name = |id: Id| -> String {
+        if id == user.me.card().id() {
+            return "Вы".into();
+        }
+        let key = hex::encode(id);
+        contacts
+            .iter()
+            .find(|c| c["id"] == key)
+            .and_then(|c| c["name"].as_str())
+            .unwrap_or("Нет в контактах")
+            .to_owned()
+    };
+    let rooms=timeline.rooms.into_iter().map(|(id,r)|json!({
+        "name":r.name,"id":hex::encode(id),"members":r.members.into_iter().map(name).collect::<Vec<_>>()
+    })).collect::<Vec<_>>();
+    let history=timeline.items.into_iter().map(|m|{
+        let mut item=json!({"id":hex::encode(m.peer),"out":m.outgoing,"status":m.delivery.label(),"text":m.text,"time":m.timestamp,"author":name(m.author)});
+        if let Some((filename,bytes))=m.file{
+            item["file"]=json!(filename);
+            item["bytes"]=json!(Base64::encode_string(&bytes));
+        }
+        item
+    }).collect::<Vec<_>>();
+    contacts.extend(rooms);
     Ok(json!({"me":info(user.me.card())?,"contacts":contacts,"history":history}))
+}
+
+/// Exchange a temporary key buffer with the app's Android Keystore adapter.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_safetie_app_Bridge_background(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    path: JString<'_>,
+    array: JByteArray<'_>,
+    restore: jni::sys::jboolean,
+) -> jni::sys::jboolean {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        if env.get_array_length(&array).map_err(failed)? != 32 {
+            return Err(Error::Invalid);
+        }
+        let mut slot = ACCOUNT.lock().map_err(failed)?;
+        if restore == 0 {
+            let mut bytes = Zeroizing::new([0i8; 32]);
+            for (dst, src) in bytes
+                .iter_mut()
+                .zip(slot.as_ref().ok_or(Error::Invalid)?.v.session_key())
+            {
+                *dst = *src as i8;
+            }
+            env.set_byte_array_region(&array, 0, &bytes[..])
+                .map_err(failed)?;
+        } else if slot.is_none() {
+            let path = String::from(env.get_string(&path).map_err(failed)?);
+            let mut key = crypto::SharedSecret::default();
+            let bytes = Zeroizing::new(env.convert_byte_array(&array).map_err(failed)?);
+            key.copy_from_slice(&bytes);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(failed)?;
+            let v = rt.block_on(Vault::resume(path.into(), key))?;
+            let me = rt.block_on(v.identity(None))?;
+            let node = Node::new(v.clone(), me.clone());
+            *slot = Some(Account {
+                v,
+                me,
+                node,
+                pending: None,
+            });
+        }
+        Ok(())
+    }));
+    u8::from(matches!(result, Ok(Ok(()))))
 }
 
 /// Decode a single square luminance frame from the Android camera.

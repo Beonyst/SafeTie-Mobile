@@ -1047,6 +1047,7 @@ name = "safetie-mobile"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64ct",
  "crypto",
  "hex",
  "identity",
@@ -1233,6 +1234,7 @@ dependencies = [
 name = "sync"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "crypto",
  "identity",
  "postcard",

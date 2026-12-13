@@ -89,16 +89,36 @@ public final class SyncService extends Service {
         }catch(SecurityException ignored){ /* Notification permission revoked. */ }
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
-        if(!keeping()){stopSelf(startId);return START_NOT_STICKY;}
+        boolean recovery=ResumeReceiver.enabled(this);
+        if(!keeping()&&!recovery){stopSelf(startId);return START_NOT_STICKY;}
         try{
             getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel(STATUS,"Фоновый обмен",NotificationManager.IMPORTANCE_LOW));
             startForeground(RUNNING,card(this,STATUS).setContentTitle("SafeTie")
                 .setContentText("Обмен по Bluetooth включён").setOngoing(true)
                 .setCategory(Notification.CATEGORY_SERVICE).build());
-        }catch(RuntimeException e){failed(this);stopSelf(startId);}
-        // A killed process has lost the unlocked vault. Wait for the next login.
-        return START_NOT_STICKY;
+        }catch(RuntimeException e){failed(this);stopSelf(startId);return START_NOT_STICKY;}
+        if(active==null && recovery){
+            requested=true;
+            int token=epoch;
+            WORK.execute(()->{
+                try{
+                    if(!ResumeReceiver.restore(this))throw new IllegalStateException();
+                    JSONArray list=Bridge.run("list","","").getJSONArray("contacts");
+                    MAIN.post(()->{
+                        if(token!=epoch||!requested||active!=null)return;
+                        BluetoothAdapter adapter=getSystemService(android.bluetooth.BluetoothManager.class).getAdapter();
+                        if(adapter==null||!ResumeReceiver.enabled(this)){failed(this);stopSelf(startId);return;}
+                        connect(this,adapter,list);
+                    });
+                }catch(Exception e){
+                    MAIN.post(()->{
+                        if(token==epoch&&active==null){requested=false;stopSelf(startId);}
+                    });
+                }
+            });
+        }
+        return recovery?START_STICKY:START_NOT_STICKY;
     }
     @Override public IBinder onBind(Intent intent){return null;}
 }

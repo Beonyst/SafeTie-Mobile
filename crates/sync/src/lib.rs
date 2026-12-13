@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod chat;
 pub mod meeting;
 use crypto::{Error, Result, blocking, hash};
 use identity::{Card, ContactStore, Id, Identity};
@@ -337,6 +338,48 @@ mod tests {
         assert!(b.history().await?.is_empty());
         meet(&a, &c).await?;
         assert!(a.history().await?[0].delivery == storage::Delivery::Delivered);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn group_file_and_reply() -> Result<()> {
+        let (a, b, c) = tokio::try_join!(node(1), node(2), node(3))?;
+        for i in [&a, &b, &c] {
+            for j in [&a, &b, &c] {
+                let card = j.me.card();
+                if i.me.card() != card {
+                    i.vault.add(card.clone(), card.digest()?).await?;
+                }
+            }
+        }
+        let room = a
+            .create_room("Группа".into(), vec![b.me.card().id(), c.me.card().id()])
+            .await?;
+        let content: Vec<u8> = (0..6100).map(|i| i as u8).collect();
+        a.post(room, Some("вложение.bin".into()), content.clone())
+            .await?;
+        assert_eq!(a.timeline().await?.items.len(), 2);
+        meet(&a, &b).await?;
+        b.post(room, None, "Ответ".as_bytes().to_vec()).await?;
+        meet(&b, &c).await?;
+        let t = c.timeline().await?;
+        assert_eq!(t.rooms[&room].name, "Группа");
+        assert_eq!(t.items.len(), 3);
+        assert!(
+            t.items
+                .iter()
+                .any(|m| m.text == "Ответ" && m.author == b.me.card().id())
+        );
+        assert!(
+            t.items
+                .iter()
+                .any(|m| m.file.as_ref().is_some_and(|(_, data)| *data == content))
+        );
+        assert!(c.post(room, Some("../bad".into()), vec![1]).await.is_err());
+        assert!(
+            c.post(room, Some("large".into()), vec![0; chat::MAX_FILE + 1])
+                .await
+                .is_err()
+        );
         Ok(())
     }
     proptest::proptest! {

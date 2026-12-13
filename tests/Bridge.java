@@ -82,6 +82,14 @@ public final class Bridge {
         if(!run("arrivals","","","",null).equals("{\"count\":1}"))throw new AssertionError("duplicate or missing arrival");
         String confirmed=run("list","","","",null);
         if(!confirmed.contains("\"status\":\"Доставлено\""))throw new AssertionError("receipt");
+        byte[] binary=new byte[5101];
+        for(int i=0;i<binary.length;i++)binary[i]=(byte)(i+(dial?1:0));
+        run("file",id,local+".bin",java.util.Base64.getEncoder().encodeToString(binary),null);
+        run("auto",dial?id:"","",route,stream);
+        String files=run("list","","","",null);
+        for(int i=0;i<binary.length;i++)binary[i]=(byte)(i+(dial?0:1));
+        if(!files.contains(other+".bin") || !files.contains(java.util.Base64.getEncoder().encodeToString(binary)))
+            throw new AssertionError("attachment roundtrip");
         run("lock","","","",null);
     }
     public static void main(String[] args)throws Exception{
