@@ -14,6 +14,10 @@ const WIDTH: u64 = 64;
 /// Authenticated full-duplex record layer. Discard session on I/O error.
 #[async_trait]
 pub trait BtpSession: Send {
+    /// Pinned identity, only when the authenticated peer supports profile exchange.
+    fn profile_peer(&self) -> Option<identity::Id> {
+        None
+    }
     /// Send one padded record.
     async fn send_stream(&mut self, data: &[u8]) -> Result<()>;
     /// Authenticate and strip padding from a record.
@@ -55,7 +59,10 @@ fn tag(k: &SharedSecret, i: u64) -> Result<SharedSecret> {
 fn advance(k: &SharedSecret) -> Result<SharedSecret> {
     derive(&k[..], b"rotate")
 }
+// Encrypted padding was all zero in older clients. They ignore this suffix.
+const PROFILE_CAP: &[u8] = b"STprofile1";
 struct Receiver {
+    profiles: bool,
     key: SharedSecret,
     window: Window,
 }
@@ -63,6 +70,7 @@ impl Receiver {
     fn new(key: SharedSecret) -> Self {
         Self {
             key,
+            profiles: false,
             window: Window::default(),
         }
     }
@@ -80,11 +88,13 @@ impl Receiver {
         let len = u16::from_be_bytes([size[0], size[1]]) as usize;
         let msg = data.get(..len).ok_or(Error::Invalid)?;
         self.window.accept(i)?;
+        self.profiles |= data[len..].ends_with(PROFILE_CAP);
         Ok(Some(msg.to_vec()))
     }
 }
 /// Session with separate sender chains and bounded late delivery.
 pub struct Session {
+    peer: identity::Id,
     io: Connection,
     tx: SharedSecret,
     seq: u64,
@@ -163,6 +173,7 @@ impl Session {
         flight(&mut c, &tx, b"confirm", &[]).await?;
         receive(&mut c, &rx, b"confirm", 0).await?;
         Ok(Self {
+            peer: peer.id(),
             io: c,
             tx,
             seq: 0,
@@ -174,6 +185,9 @@ impl Session {
 }
 #[async_trait]
 impl BtpSession for Session {
+    fn profile_peer(&self) -> Option<identity::Id> {
+        self.rx.profiles.then_some(self.peer)
+    }
     async fn send_stream(&mut self, data: &[u8]) -> Result<()> {
         if data.len() > RECORD - 58 {
             return Err(Error::Limit);
@@ -188,6 +202,10 @@ impl BtpSession for Session {
         let mut padded = vec![0; RECORD - 56];
         padded[..2].copy_from_slice(&(data.len() as u16).to_be_bytes());
         padded[2..2 + data.len()].copy_from_slice(data);
+        let start = padded.len() - PROFILE_CAP.len();
+        if data.len() + 2 <= start {
+            padded[start..].copy_from_slice(PROFILE_CAP);
+        }
         let body = seal(&self.tx, &prefix[..16], &padded)?;
         self.io.link.write(&[&prefix[..16], &body].concat()).await
     }
@@ -244,8 +262,10 @@ mod tests {
             Session::establish(c, &a, b.card(), true),
             Session::establish(d, &b, a.card(), false)
         )?;
+        assert!(r.profile_peer().is_none());
         s.send_stream(b"before").await?;
         assert_eq!(r.recv_stream().await?, b"before");
+        assert_eq!(r.profile_peer(), Some(a.card().id()));
         s.started -= ROTATION;
         s.send_stream(b"after").await?;
         assert_eq!(r.recv_stream().await?, b"after");

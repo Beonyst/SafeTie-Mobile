@@ -118,6 +118,59 @@ async fn command(
     };
     match op {
         "unlock" | "list" | "changes" => {}
+        "react" => {
+            let post = hex::decode(&b)
+                .map_err(failed)?
+                .try_into()
+                .map_err(failed)?;
+            user.node
+                .react(id()?, post, c.parse().map_err(failed)?)
+                .await?;
+            return Ok(json!({}));
+        }
+        "chatAvatar" => {
+            let profile = user.v.contact_profile(id()?).await?;
+            let revision = profile.revision().to_string();
+            if b == revision {
+                return Ok(json!({}));
+            }
+            return Ok(
+                json!({"revision":revision,"avatar":Base64::encode_string(profile.avatar())}),
+            );
+        }
+        "contactProfile" => {
+            let profile = user.v.contact_profile(id()?).await?;
+            return Ok(
+                json!({"bio":profile.bio(),"avatar":Base64::encode_string(profile.avatar())}),
+            );
+        }
+        "profile" | "saveProfile" => {
+            let mut profile = user.v.profile().await?;
+            if op == "saveProfile" {
+                let mode = if let Some(mode) = b.strip_prefix("share:") {
+                    profile.shared = true;
+                    mode
+                } else if let Some(mode) = b.strip_prefix("private:") {
+                    profile.shared = false;
+                    mode
+                } else {
+                    b.as_str()
+                };
+                let bytes = match mode {
+                    "keep" => None,
+                    "clear" => Some(vec![]),
+                    "replace" if c.len() <= storage::MAX_AVATAR.div_ceil(3) * 4 => {
+                        Some(Base64::decode_vec(&c).map_err(failed)?)
+                    }
+                    _ => return Err(Error::Invalid),
+                };
+                profile.update(a, bytes.as_deref())?;
+                user.v.save_profile(profile.clone()).await?;
+            }
+            return Ok(
+                json!({"shared":profile.shared,"bio":profile.bio(),"avatar":Base64::encode_string(profile.avatar())}),
+            );
+        }
         "arrivals" => {
             let chats: Vec<_> = user
                 .node
@@ -226,6 +279,7 @@ async fn command(
             continue;
         }
         let mut item = json!({
+            "post":m.post_id.map(hex::encode),"counts":m.counts,"mine":m.mine,
             "revision":revision, "id":hex::encode(m.peer), "out":m.outgoing,
             "status":status, "text":m.text, "time":m.timestamp, "author":author
         });

@@ -142,7 +142,52 @@ public final class MainActivity extends Activity {
         d.setColor(color);d.setCornerRadius(dp(radius));return d;
     }
     private TextView pageTitle;
-    private static final int ATTACH=31,EXPORT_FILE=32;
+    private ImageView chatPhoto;
+    private String photoRevision="";
+    private void addChatAvatar(JSONObject card){
+        String name=card.optString("name").trim();
+        FrameLayout badge=new FrameLayout(this);
+        badge.setBackground(box(MINT,20));
+        badge.setClipToOutline(true);
+        TextView initial=new TextView(this);
+        initial.setGravity(Gravity.CENTER);
+        initial.setTextColor(TEAL);
+        initial.setTextSize(18);
+        initial.setText(name.isEmpty()?"?":name.substring(0,name.offsetByCodePoints(0,1)).toUpperCase(Locale.ROOT));
+        badge.addView(initial,new FrameLayout.LayoutParams(-1,-1));
+        chatPhoto=new ImageView(this);
+        chatPhoto.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        badge.addView(chatPhoto,new FrameLayout.LayoutParams(-1,-1));
+        badge.setContentDescription("Профиль · "+name);
+        badge.setOnClickListener(v->details(card));
+        LinearLayout bar=(LinearLayout)pageTitle.getParent();
+        LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(dp(40),dp(40));
+        size.setMarginStart(dp(6));
+        bar.addView(badge,bar.indexOfChild(pageTitle),size);
+        refreshChatAvatar();
+    }
+    private void refreshChatAvatar(){
+        final ImageView target=chatPhoto;
+        final String id=current,known=photoRevision;
+        final int epoch=generation;
+        if(target==null||id==null)return;
+        WORK.execute(()->{
+            try{
+                JSONObject result=Bridge.run("chatAvatar",id,known);
+                if(!result.has("revision"))return;
+                String encoded=result.optString("avatar");
+                byte[] bytes=android.util.Base64.decode(encoded,android.util.Base64.DEFAULT);
+                Bitmap photo=bytes.length==0?null:BitmapFactory.decodeByteArray(bytes,0,bytes.length);
+                runOnUiThread(()->{
+                    if(epoch!=generation||target!=chatPhoto||!id.equals(current))return;
+                    photoRevision=result.optString("revision");
+                    target.setImageBitmap(photo);
+                    target.setBackgroundColor(photo==null?Color.TRANSPARENT:MINT);
+                });
+            }catch(Exception ignored){/* Keep the initial and retry on the next exchange. */}
+        });
+    }
+    private static final int ATTACH=31,EXPORT_FILE=32,AVATAR=33;
     private String filePeer;
     private JSONObject exporting;
     private TextView text(LinearLayout p,String value,int size,int color){
@@ -177,6 +222,7 @@ public final class MainActivity extends Activity {
         if(back!=null)button(top,"‹",false,back).setMinWidth(dp(46));
         TextView heading=text(top,"  "+title,22,INK);
         pageTitle=heading;
+        chatPhoto=null;photoRevision="";
         heading.setLayoutParams(weight());heading.setSingleLine(true);heading.setEllipsize(TextUtils.TruncateAt.END);
         if(data!=null)button(top,"Закрыть",false,this::hideProfile);
         scroll=new ScrollView(this);
@@ -395,6 +441,10 @@ public final class MainActivity extends Activity {
         external=false;
         if(data==null||status!=RESULT_OK||intent==null||intent.getData()==null)return;
         Uri uri=intent.getData();
+        if(requestCode==AVATAR){
+            if(showingProfile && bioField!=null)saveProfile("replace",uri);
+            return;
+        }
         if(requestCode==ATTACH){
             String peer=filePeer;
             if(peer==null||!peer.equals(current))return;
@@ -444,7 +494,17 @@ public final class MainActivity extends Activity {
         }
         contacts();
     }
+    private AlertDialog contactDetails;
     private void details(JSONObject card){
+        if(card.has("members"))showDetails(card,null);
+        else{
+            String id=card.optString("id");
+            request(()->Bridge.run("contactProfile",id,""),v->{
+                if(id.equals(current))showDetails(card,v);
+            },"Не удалось открыть карточку контакта");
+        }
+    }
+    private void showDetails(JSONObject card,JSONObject profile){
         AlertDialog.Builder dialog=new AlertDialog.Builder(this).setTitle(card.optString("name")).setNegativeButton("Назад",null);
         if(card.has("members")){
             JSONArray people=card.optJSONArray("members");
@@ -453,12 +513,34 @@ public final class MainActivity extends Activity {
             dialog.setMessage(names);
         }else{
             String id=card.optString("id");
-            dialog.setMessage(fingerprint(card)+"\n\nУдаление контакта не отзывает уже переданные письма.")
+            ScrollView viewport=new ScrollView(this);
+            LinearLayout panel=column();
+            panel.setBackgroundColor(WHITE);
+            panel.setPadding(dp(22),dp(12),dp(22),dp(12));
+            viewport.addView(panel);
+            String encoded=profile.optString("avatar"),bio=profile.optString("bio");
+            if(!encoded.isEmpty()){
+                byte[] png=android.util.Base64.decode(encoded,android.util.Base64.DEFAULT);
+                ImageView avatar=new ImageView(this);
+                avatar.setImageBitmap(BitmapFactory.decodeByteArray(png,0,png.length));
+                avatar.setContentDescription("Аватар контакта");
+                panel.addView(avatar,new LinearLayout.LayoutParams(-1,dp(176)));
+            }
+            if(!bio.isEmpty()){
+                text(panel,"О себе",14,TEAL);
+                text(panel,bio,17,INK);
+            }else if(encoded.isEmpty()){
+                text(panel,"Профиль пока недоступен. Данные появятся после обмена, если контакт открыл к ним доступ.",15,MUTED);
+            }
+            text(panel,"Отпечаток контакта",14,TEAL);
+            text(panel,fingerprint(card),14,INK).setTypeface(Typeface.MONOSPACE);
+            text(panel,"Удаление контакта не отзывает уже переданные письма.",14,MUTED);
+            dialog.setView(viewport)
                 .setPositiveButton("Удалить контакт",(d,i)->{
                     if(data!=null)request(()->Bridge.run("remove",id,""),v->{drafts.remove(id);data=v;contacts();},"Ошибка удаления");
                 });
         }
-        dialog.show();
+        contactDetails=dialog.show();
     }
     private void chat(JSONObject card){
         current=card.optString("id");
@@ -467,6 +549,7 @@ public final class MainActivity extends Activity {
         scroll.setOnScrollChangeListener((view,x,y,oldX,oldY)->{
             if(view==scroll&&y>oldY)readIfVisible();
         });
+        if(!card.has("members"))addChatAvatar(card);
         pageTitle.setTextColor(TEAL);
         pageTitle.setOnClickListener(v->details(card));
         text(body,"Автообмен по Bluetooth  ·  7 дней",14,MUTED);
@@ -500,6 +583,31 @@ public final class MainActivity extends Activity {
             },"Не удалось сохранить сообщение");
         });
     }
+    private static final String[] EMOJI={"🔥","❤️","😱","🤯","💔"};
+    private AlertDialog reactions;
+    private void chooseReaction(JSONObject card,JSONObject message){
+        String peer=message.optString("id"),post=message.optString("post");
+        int mine=message.optInt("mine");
+        String[] names={"Огонёк","Сердце","Испуг","Взрыв головы","Разбитое сердце"};
+        String[] choices=new String[EMOJI.length];
+        for(int i=0;i<choices.length;i++)
+            choices[i]=EMOJI[i]+"   "+names[i]+(((mine>>i)&1)!=0?"   ✓":"");
+        reactions=new AlertDialog.Builder(this).setTitle("Реакции · до двух")
+            .setItems(choices,(dialog,index)->{
+                if(!peer.equals(current)||data==null)return;
+                if(Integer.bitCount(mine)>=2&&(mine&(1<<index))==0){
+                    toast("Сначала снимите одну из двух реакций");return;
+                }
+                JSONObject base=data;
+                request(()->{
+                    Bridge.run("react",peer,post,Integer.toString(index),null);
+                    return Bridge.update(base,null,null);
+                },v->{
+                    data=v;
+                    if(peer.equals(current))updateMessages(card,false,-1);
+                },"Не удалось отправить реакцию");
+            }).setNegativeButton("Отмена",null).show();
+    }
     private LinearLayout bubble(JSONObject card,JSONObject m,DateFormat fmt){
         boolean out=m.optBoolean("out");
         LinearLayout bubble=column();bubble.setBackground(box(out?MINT:WHITE,16));
@@ -516,6 +624,16 @@ public final class MainActivity extends Activity {
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,m.optString("file")),EXPORT_FILE);
         });
         text(bubble,(out?m.optString("status")+" · ":"")+fmt.format(new Date(m.optLong("time"))),12,MUTED);
+        if(!m.isNull("post")){
+            JSONArray counts=m.optJSONArray("counts");
+            StringBuilder summary=new StringBuilder();
+            for(int i=0;i<EMOJI.length;i++){
+                int count=counts.optInt(i);
+                if(count>0)summary.append(EMOJI[i]).append(" ").append(count).append("   ");
+            }
+            if(summary.length()>0)text(bubble,summary.toString().trim(),16,TEAL);
+            bubble.setOnLongClickListener(view->{chooseReaction(card,m);return true;});
+        }
         return bubble;
     }
     private void updateMessages(JSONObject card,boolean follow,int appendFrom){
@@ -575,6 +693,58 @@ public final class MainActivity extends Activity {
     private String lockInfo(boolean on){
         return on?"При возвращении потребуется пароль.":"Профиль останется открытым, пока Android сохраняет приложение в памяти.";
     }
+    private CheckBox shareProfile;
+    private EditText bioField;
+    private JSONObject personal;
+    private void saveProfile(String mode,Uri uri){
+        String action=(shareProfile.isChecked()?"share:":"private:")+mode;
+        String bio=bioField.getText().toString().trim();
+        if(bio.codePointCount(0,bio.length())>160){toast("Максимум 160 символов");return;}
+        request(()->{
+            String encoded="";
+            if(uri!=null){
+                try(InputStream in=getContentResolver().openInputStream(uri);
+                    ByteArrayOutputStream out=new ByteArrayOutputStream()){
+                    byte[] buffer=new byte[8192];int n;
+                    while((n=in.read(buffer))!=-1){
+                        if(out.size()+n>8*1024*1024)throw new IOException();
+                        out.write(buffer,0,n);
+                    }
+                    if(out.size()==0)throw new IOException();
+                    encoded=android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP);
+                }
+            }
+            return Bridge.run("saveProfile",bio,action,encoded,null);
+        },v->{personal=v;profileIfOpen();toast("Профиль сохранён");},"Не удалось сохранить профиль. Выберите JPEG или PNG до 8 МиБ");
+    }
+    private void personalPanel(){
+        LinearLayout box=panel();
+        text(box,"О себе",16,TEAL);
+        String encoded=personal.optString("avatar");
+        if(!encoded.isEmpty()){
+            byte[] bytes=android.util.Base64.decode(encoded,android.util.Base64.DEFAULT);
+            ImageView photo=new ImageView(this);
+            photo.setImageBitmap(BitmapFactory.decodeByteArray(bytes,0,bytes.length));
+            photo.setContentDescription("Мой аватар");
+            box.addView(photo,new LinearLayout.LayoutParams(dp(96),dp(96)));
+        }
+        bioField=input(box,"Описание до 160 символов",false);
+        bioField.setText(personal.optString("bio"));
+        shareProfile=new CheckBox(this);
+        shareProfile.setText("Показывать аватар и описание моим контактам");
+        shareProfile.setTextColor(INK);
+        shareProfile.setChecked(personal.optBoolean("shared"));
+        box.addView(shareProfile);
+        text(box,"Изменения видны после следующего прямого обмена по Bluetooth.",14,MUTED);
+        button(box,"Сохранить профиль",true,()->saveProfile("keep",null));
+        button(box,"Выбрать аватар и сохранить",false,()->{
+            external=true;
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"image/png","image/jpeg"})
+                .addCategory(Intent.CATEGORY_OPENABLE),AVATAR);
+        });
+        if(!encoded.isEmpty())button(box,"Убрать аватар",false,()->saveProfile("clear",null));
+    }
     private boolean showingProfile;
     private void profileIfOpen(){if(data!=null&&showingProfile)profile();}
     private void profile(){
@@ -584,6 +754,8 @@ public final class MainActivity extends Activity {
         JSONObject me=data.optJSONObject("me");
         text(body,me.optString("name"),26,INK);
         text(body,fingerprint(me),14,MUTED).setTypeface(Typeface.MONOSPACE);
+        if(personal!=null)personalPanel();
+        else request(()->Bridge.run("profile","",""),v->{personal=v;profileIfOpen();},"Не удалось загрузить профиль");
         button(body,"Мой QR и код встречи",true,this::myCode);
         LinearLayout appearance=panel();
         text(appearance,"Оформление",20,INK);
@@ -725,6 +897,7 @@ public final class MainActivity extends Activity {
                     if(epoch!=generation||data==null)return;
                     if(busy){root.postDelayed(this::refresh,500);return;}
                     if(data!=base){refresh();return;}
+                    refreshChatAvatar();
                     if(v==base){openPendingChat();return;}
                     boolean joined=v.optJSONArray("contacts").length()>data.optJSONArray("contacts").length();
                     data=v;if(radio!=null)radio.update(v.optJSONArray("contacts"));
@@ -898,6 +1071,9 @@ public final class MainActivity extends Activity {
     }
     private void clear(){clear(false);}
     private void clear(boolean keep){
+        personal=null;bioField=null;shareProfile=null;
+        if(contactDetails!=null){contactDetails.dismiss();contactDetails=null;}
+        if(reactions!=null){reactions.dismiss();reactions=null;}
         exporting=null;filePeer=null;
         cancelBiometric();
         generation++;busy=false;stopSearch();adding=false;showingProfile=false;

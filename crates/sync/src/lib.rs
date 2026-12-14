@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod chat;
 pub mod meeting;
+mod profiles;
 use crypto::{Error, Result, blocking, hash};
 use identity::{Card, ContactStore, Id, Identity};
 use protocol_btp::BtpSession;
@@ -116,6 +117,7 @@ fn unpack(me: &Identity, e: Envelope, contacts: &[Card]) -> Result<Payload> {
 /// Offline queue, inbox and opaque relay cache.
 #[derive(Clone)]
 pub struct Node {
+    reactions: std::sync::Arc<tokio::sync::Mutex<()>>,
     cache: std::sync::Arc<tokio::sync::Mutex<chat::Cache>>,
     arrivals: Arc<Mutex<BTreeSet<Id>>>,
     vault: Vault,
@@ -127,6 +129,7 @@ impl Node {
         Self {
             vault,
             me,
+            reactions: Default::default(),
             cache: Default::default(),
             arrivals: Default::default(),
         }
@@ -176,11 +179,15 @@ impl Node {
         let mut map = self.inventory().await?;
         if dial {
             push(s, &map, &self.vault).await?;
-            self.pull(s, &mut map).await
+            self.pull(s, &mut map).await?;
         } else {
             self.pull(s, &mut map).await?;
-            push(s, &map, &self.vault).await
+            push(s, &map, &self.vault).await?;
         }
+        if let Some(peer) = s.profile_peer() {
+            profiles::exchange(&self.vault, s, peer, dial).await?;
+        }
+        Ok(())
     }
     async fn pull(&self, s: &mut dyn BtpSession, map: &mut BTreeMap<Id, Vec<u8>>) -> Result<()> {
         let mut seen = BTreeSet::new();
@@ -311,6 +318,101 @@ mod tests {
             Session::establish(d, &b.me, a.me.card(), false)
         )?;
         tokio::try_join!(a.sync(&mut s, true), b.sync(&mut r, false))?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn direct_profiles() -> Result<()> {
+        let (a, b) = tokio::try_join!(node(1), node(2))?;
+        for (local, remote) in [(&a, &b), (&b, &a)] {
+            let card = remote.me.card();
+            local.vault.add(card.clone(), card.digest()?).await?;
+        }
+        let id = a.me.card().id();
+        let mut profile = a.vault.profile().await?;
+        profile.update("Личное".into(), None)?;
+        a.vault.save_profile(profile.clone()).await?;
+        meet(&a, &b).await?;
+        assert_eq!(b.vault.contact_profile(id).await?.bio(), "");
+        profile.shared = true;
+        profile.update("Привет".into(), None)?;
+        a.vault.save_profile(profile.clone()).await?;
+        meet(&b, &a).await?;
+        assert_eq!(b.vault.contact_profile(id).await?.bio(), "Привет");
+        assert!(b.history().await?.is_empty());
+        profile.shared = false;
+        a.vault.save_profile(profile).await?;
+        meet(&a, &b).await?;
+        b.vault.cache_profile(id, 1, "stale".into(), vec![]).await?;
+        assert_eq!(b.vault.contact_profile(id).await?.bio(), "");
+        assert!(
+            b.vault
+                .cache_profile(id, 3, "bad".into(), vec![1])
+                .await
+                .is_err()
+        );
+        b.vault.remove(id).await?;
+        assert_eq!(b.vault.contact_profile(id).await?.revision(), 0);
+        assert!(
+            b.vault
+                .cache_profile(id, 4, "late".into(), vec![])
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn reactions_survive_reordering_and_reopen() -> Result<()> {
+        let (a, b, c) = tokio::try_join!(node(1), node(2), node(3))?;
+        for local in [&a, &b, &c] {
+            for remote in [&a, &b, &c] {
+                let card = remote.me.card();
+                if card.id() != local.me.card().id() {
+                    local.vault.add(card.clone(), card.digest()?).await?;
+                }
+            }
+        }
+        let peer = b.me.card().id();
+        a.send(peer, "same".into()).await?;
+        a.send(peer, "same".into()).await?;
+        let post = a.timeline().await?.items[0].post_id.unwrap();
+        tokio::try_join!(a.react(peer, post, 0), a.react(peer, post, 1))?;
+        assert!(a.react(peer, post, 2).await.is_err());
+        assert!(a.react(peer, post, 5).await.is_err());
+        a.react(peer, post, 0).await?;
+        meet(&a, &b).await?;
+        b.react(a.me.card().id(), post, 1).await?;
+        meet(&a, &b).await?;
+        let t = Node::new(a.vault.clone(), a.me.clone()).timeline().await?;
+        assert_eq!(t.items.len(), 2);
+        assert_eq!(t.items[0].counts, [0, 2, 0, 0, 0]);
+        assert_eq!(t.items[1].counts, [0; 5]);
+        let room = a
+            .create_room("group".into(), vec![peer, c.me.card().id()])
+            .await?;
+        let group = a
+            .timeline()
+            .await?
+            .items
+            .iter()
+            .find(|m| m.peer == room)
+            .unwrap()
+            .post_id
+            .unwrap();
+        a.react(room, group, 4).await?;
+        meet(&a, &b).await?;
+        b.react(room, group, 3).await?;
+        meet(&b, &c).await?;
+        meet(&a, &c).await?;
+        assert_eq!(
+            c.timeline()
+                .await?
+                .items
+                .iter()
+                .find(|m| m.peer == room)
+                .unwrap()
+                .counts,
+            [0, 0, 0, 1, 1]
+        );
         Ok(())
     }
     #[tokio::test]

@@ -49,6 +49,12 @@ struct Part {
 /// One logical chat item, with a file only after full hash verification.
 #[derive(Clone)]
 pub struct Item {
+    /// Stable across recipients, retries and delivery status changes.
+    pub post_id: Option<Id>,
+    /// Counts in REACTIONS order.
+    pub counts: [u8; 5],
+    /// Local selections in the low five bits.
+    pub mine: u8,
     number: Option<u64>,
     /// Digest of the rendered content, independent of the local author label.
     pub revision: Id,
@@ -152,12 +158,44 @@ pub(super) fn incoming_chat(me: Id, author: Id, text: &str) -> Option<Id> {
         None => Some(author),
     }
 }
+/// Bit positions are part of the wire format.
+pub const REACTIONS: [&str; 5] = ["🔥", "❤️", "😱", "🤯", "💔"];
+// Invalid base64 in the v2 namespace keeps control rows hidden on older clients.
+const VOTE: &str = "\0SafeTie/v2/!reaction1/";
+#[derive(Serialize, Deserialize)]
+struct Vote {
+    room: Option<Id>,
+    post: Id,
+    sequence: u64,
+    mask: u8,
+}
+impl Vote {
+    fn parse(text: &str) -> Option<Self> {
+        let raw = Base64::decode_vec(text.strip_prefix(VOTE)?).ok()?;
+        let vote = decode::<Self>(&raw).ok()?;
+        (vote.sequence > 0 && vote.mask < 32 && vote.mask.count_ones() <= 2).then_some(vote)
+    }
+}
+fn post_id(author: Id, meta: &Descriptor) -> Result<Id> {
+    Ok(hash(&encode(&(b"post/v1", author, meta))?))
+}
 pub(super) fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
     let mut result = Timeline::default();
     let mut collected = BTreeMap::new();
+    let mut votes = BTreeMap::new();
     for m in history {
         let author = if m.outgoing { me } else { m.peer };
+        if let Some(v) = Vote::parse(&m.text) {
+            // The voter is always derived from the authenticated letter.
+            let key = (v.room.unwrap_or(m.peer), v.post, author, v.room.is_some());
+            let state = votes.entry(key).or_insert((0, 0));
+            *state = (*state).max((v.sequence, v.mask));
+            continue;
+        }
         let mut item = Item {
+            post_id: None,
+            counts: [0; 5],
+            mine: 0,
             number: None,
             revision: [0; 32],
             peer: m.peer,
@@ -180,6 +218,7 @@ pub(super) fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
             item.peer = room.id()?;
             result.rooms.insert(item.peer, room.clone());
         }
+        item.post_id = Some(post_id(author, &meta)?);
         item.number = meta.number();
         let key = (item.peer, author, hash(&encode(&meta)?));
         let group = collected.entry(key).or_insert_with(|| Assembly {
@@ -199,6 +238,22 @@ pub(super) fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
         copies,
     } in collected.into_values()
     {
+        let post = item.post_id.ok_or(Error::Invalid)?;
+        let direct = [me, item.peer];
+        let voters = meta
+            .room
+            .as_ref()
+            .map_or(direct.as_slice(), |r| r.members.as_slice());
+        for &voter in voters {
+            if let Some(&(_, mask)) = votes.get(&(item.peer, post, voter, meta.room.is_some())) {
+                if voter == me {
+                    item.mine = mask;
+                }
+                for (i, n) in item.counts.iter_mut().enumerate() {
+                    *n += (mask >> i) & 1;
+                }
+            }
+        }
         let n = meta.size.div_ceil(PART).max(1);
         let recipients = meta.room.as_ref().map_or(1, |r| r.members.len() - 1);
         if item.outgoing && copies.len() != n * recipients {
@@ -231,6 +286,9 @@ pub(super) fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
             item.outgoing,
             item.timestamp,
             item.number,
+            item.post_id,
+            item.mine,
+            item.counts,
             item.delivery,
             &item.text,
             file,
@@ -244,9 +302,12 @@ pub(super) fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     Plain(Id),
-    Parts(Id, Id, Id),
+    Parts(Id, Id),
 }
 fn group(me: Id, id: Id, m: &Message) -> Result<Group> {
+    if let Some(v) = Vote::parse(&m.text) {
+        return Ok(Group::Parts(v.room.unwrap_or(m.peer), v.post));
+    }
     if let Some(text) = m.text.strip_prefix(PREFIX)
         && let Ok(bytes) = Base64::decode_vec(text)
         && let Ok(part) = decode::<Part>(&bytes)
@@ -256,7 +317,7 @@ fn group(me: Id, id: Id, m: &Message) -> Result<Group> {
             Some(r) => r.id()?,
             None => m.peer,
         };
-        return Ok(Group::Parts(peer, author, hash(&encode(&part.meta)?)));
+        return Ok(Group::Parts(peer, post_id(author, &part.meta)?));
     }
     Ok(Group::Plain(id))
 }
@@ -383,6 +444,55 @@ impl Node {
             }
         }
     }
+    /// Toggle a choice. Each update supersedes the entire previous selection,
+    /// including when clearing the last bit. Serialize local read-modify-write.
+    pub async fn react(&self, target: Id, post: Id, index: usize) -> Result<()> {
+        if index >= REACTIONS.len() {
+            return Err(Error::Invalid);
+        }
+        let _guard = self.reactions.lock().await;
+        let timeline = self.timeline().await?;
+        let item = timeline
+            .items
+            .iter()
+            .find(|m| m.peer == target && m.post_id == Some(post))
+            .ok_or(Error::Invalid)?;
+        let mask = item.mine ^ (1 << index);
+        if mask.count_ones() > 2 {
+            return Err(Error::Limit);
+        }
+        let room = timeline.rooms.get(&target);
+        let mut peers = vec![];
+        for &id in room.map_or(std::slice::from_ref(&target), |r| r.members.as_slice()) {
+            if id != self.me.card().id() {
+                peers.push(self.vault.find(id).await?.ok_or(Error::Invalid)?);
+            }
+        }
+        if peers.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let vote = Vote {
+            room: room.map(|_| target),
+            post,
+            mask,
+            sequence: self.vault.next_post_number(target).await?,
+        };
+        let text = format!("{VOTE}{}", Base64::encode_string(&encode(&vote)?));
+        let me = self.me.clone();
+        let batch = blocking(move || {
+            peers
+                .iter()
+                .map(|peer| {
+                    Ok((
+                        pack(&me, peer, text.clone())?,
+                        Message::new(peer.id(), true, text.clone())?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .await?;
+        self.vault.enqueue(batch).await
+    }
     /// Create a chat with two to five existing contacts and announce it.
     pub async fn create_room(&self, name: String, mut members: Vec<Id>) -> Result<Id> {
         let me = self.me.card().id();
@@ -482,4 +592,57 @@ impl Node {
         self.vault.enqueue(batch).await?;
         Ok(digest)
     }
+}
+
+#[test]
+fn reaction_replay_and_invalid_masks() -> Result<()> {
+    let me = [1; 32];
+    let other = [2; 32];
+    let bytes = b"hello".to_vec();
+    let part = Part {
+        meta: Descriptor {
+            room: None,
+            nonce: [3; 32],
+            file: None,
+            size: bytes.len(),
+            digest: hash(&bytes),
+        },
+        index: 0,
+        bytes,
+    };
+    let post = post_id(me, &part.meta)?;
+    let message = Message::new(
+        other,
+        true,
+        format!("{PREFIX}{}", Base64::encode_string(&encode(&part)?)),
+    )?;
+    let vote = |sequence, mask| -> Result<Message> {
+        let v = Vote {
+            post,
+            room: None,
+            sequence,
+            mask,
+        };
+        Message::new(
+            other,
+            false,
+            format!("{VOTE}{}", Base64::encode_string(&encode(&v)?)),
+        )
+    };
+    let mut history = vec![
+        vote(2, 5)?,
+        vote(1, 2)?,
+        vote(2, 5)?,
+        vote(3, 7)?,
+        vote(4, 32)?,
+        message,
+    ];
+    let first = merge(me, history.clone())?;
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].counts, [1, 0, 1, 0, 0]);
+    history.insert(0, vote(5, 0)?);
+    let cleared = merge(me, history)?;
+    assert_eq!(cleared.items[0].counts, [0; 5]);
+    assert_ne!(cleared.items[0].revision, first.items[0].revision);
+    Ok(())
 }

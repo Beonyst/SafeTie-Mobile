@@ -80,6 +80,8 @@ public final class Bridge {
         String route=dial?"01:23:45:67:89:AB":"";
         run("auto","",code,route,stream);
         if(!run("list","","","",null).contains(id))throw new AssertionError("reciprocal add");
+        String png=java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(dir.resolve(local+".png")));
+        run("saveProfile","bio-"+local,"share:replace",png,null);
         String first=run("send",id,"from-"+local,"",null);
         String revision=field(first,"revision");
         String same=run("changes",revision,"","",null);
@@ -92,18 +94,32 @@ public final class Bridge {
         stream.output.writeUTF(uuid);stream.output.flush();
         if(!uuid.equals(stream.input.readUTF()))throw new AssertionError("UUID mismatch");
         run("auto",dial?id:"","",route,stream);
+        String header=run("chatAvatar",id,"","",null);
+        if(!header.contains("iVBOR")||!run("chatAvatar",id,field(header,"revision"),"",null).equals("{}"))
+            throw new AssertionError("chat avatar refresh");
+        String remote=run("contactProfile",id,"","",null);
+        if(!remote.contains("bio-"+other)||!remote.contains("\"avatar\":\"iVBOR"))throw new AssertionError("remote profile");
         String history=run("list","","","",null);
         if(!history.contains("from-"+other)||!history.contains("from-"+local))throw new AssertionError("history");
         run("auto",dial?id:"","",route,stream);
         if(!run("arrivals","","","",null).equals("{\"chats\":[\""+id+"\"]}"))throw new AssertionError("duplicate or missing arrival");
         String confirmed=run("list","","","",null);
         if(!confirmed.contains("\"status\":\"Доставлено\""))throw new AssertionError("receipt");
+        String post=field(confirmed,"post");
+        run("react",id,post,"4",null);
+        String reacted=run("list","","","",null);
+        if(!reacted.contains("\"mine\":16"))throw new AssertionError("reaction");
+        run("saveProfile","Тест","private:keep","",null);
+        if(!run("profile","","","",null).contains("Тест"))throw new AssertionError("profile");
         String receipt=run("changes",revision,"","",null);
         if(!receipt.contains("from-"+local)||!receipt.contains("Доставлено"))throw new AssertionError("receipt change");
         byte[] binary=new byte[5101];
         for(int i=0;i<binary.length;i++)binary[i]=(byte)(i+(dial?1:0));
         run("file",id,local+".bin",java.util.Base64.getEncoder().encodeToString(binary),null);
         run("auto",dial?id:"","",route,stream);
+        if(!run("contactProfile",id,"","",null).equals("{\"avatar\":\"\",\"bio\":\"\"}"))throw new AssertionError("withdraw profile");
+        if(!run("chatAvatar",id,field(header,"revision"),"",null).contains("\"avatar\":\"\""))
+            throw new AssertionError("hidden chat avatar");
         String files=run("list","","","",null);
         for(int i=0;i<binary.length;i++)binary[i]=(byte)(i+(dial?0:1));
         if(!files.contains(other+".bin") || !files.contains(java.util.Base64.getEncoder().encodeToString(binary)))

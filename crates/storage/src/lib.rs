@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
+mod profile;
 use async_trait::async_trait;
 use crypto::{Error, Result, SharedSecret, blocking, derive, open, seal};
 use identity::{Card, ContactStore, Id, Identity};
+pub use profile::{MAX_AVATAR, Profile};
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
     WriteTransaction,
@@ -539,6 +541,8 @@ impl ContactStore for Vault {
             db(t.remove(&idx[..]))?;
             let route = derive(&k[..], &[b"route".as_slice(), &id].concat())?;
             db(db(tx.open_table(META))?.remove(&route[..]))?;
+            let profile = profile::contact_key(k, id)?;
+            db(db(tx.open_table(META))?.remove(&profile[..]))?;
             Ok(())
         })
         .await
@@ -618,6 +622,9 @@ mod tests {
         v.add(a.card().clone(), a.card().digest()?).await?;
         assert_eq!(v.next_post_number([1; 32]).await?, 1);
         assert_eq!(v.next_post_number([2; 32]).await?, 1);
+        let mut profile = v.profile().await?;
+        profile.update("PrivateName".into(), None)?;
+        v.save_profile(profile).await?;
         drop(v);
         assert!(!std::fs::read(&p)?.windows(11).any(|s| s == b"PrivateName"));
         assert!(
@@ -626,6 +633,7 @@ mod tests {
                 .is_err()
         );
         let v = Vault::unlock(p.clone(), pass()).await?;
+        assert_eq!(v.profile().await?.bio(), "PrivateName");
         assert_eq!(v.next_post_number([1; 32]).await?, 2);
         assert!(v.identity(None).await?.card() == a.card());
         assert!(v.find(a.card().id()).await?.is_some());
