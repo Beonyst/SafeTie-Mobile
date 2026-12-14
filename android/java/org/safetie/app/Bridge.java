@@ -52,11 +52,13 @@ final class Bridge {
     static final class Pipe {
         private final DataInputStream input;
         private final OutputStream output;
+        private volatile long lastProgress=android.os.SystemClock.elapsedRealtime();
+        boolean stalled(long now){return now-lastProgress>=30000;}
         Pipe(BluetoothSocket s) throws IOException {
             input = new DataInputStream(s.getInputStream());
             output = s.getOutputStream();
         }
-        public void readRecord(byte[] b) throws IOException { input.readFully(b); }
-        public void sendRecord(byte[] b) throws IOException { output.write(b); output.flush(); }
+        public void readRecord(byte[] b) throws IOException { input.readFully(b); lastProgress=android.os.SystemClock.elapsedRealtime(); }
+        public void sendRecord(byte[] b) throws IOException { output.write(b); output.flush(); lastProgress=android.os.SystemClock.elapsedRealtime(); }
     }
 }

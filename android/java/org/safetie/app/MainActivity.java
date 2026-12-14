@@ -403,14 +403,14 @@ public final class MainActivity extends Activity {
                 if(cursor!=null&&cursor.moveToFirst()&&!cursor.isNull(0))name=cursor.getString(0);
             }catch(RuntimeException ignored){}
             final String filename=name;
-            new AlertDialog.Builder(this).setTitle("Отправить файл?").setMessage(filename+" · до 128 КиБ")
+            new AlertDialog.Builder(this).setTitle("Отправить файл?").setMessage(filename+" · до 1 МиБ")
                 .setNegativeButton("Отмена",null).setPositiveButton("Отправить",(d,i)->{
                     if(data==null||!peer.equals(current))return;
                     request(()->{
                         try(InputStream in=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){
                             byte[] buffer=new byte[8192];int n;
                             while((n=in.read(buffer))!=-1){
-                                if(out.size()+n>131072)throw new IOException();
+                                if(out.size()+n>1048576)throw new IOException();
                                 out.write(buffer,0,n);
                             }
                             return Bridge.run("file",peer,filename,android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP),null);
@@ -472,10 +472,14 @@ public final class MainActivity extends Activity {
         text(body,"Автообмен по Bluetooth  ·  7 дней",14,MUTED);
         updateMessages(card,true,-1);
         LinearLayout bar=row(root);bar.setPadding(dp(12),dp(6),dp(12),dp(10));
-        button(bar,"+",false,()->{
+        Button attach=button(bar,"+",false,()->{
             external=true;filePeer=id;
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),ATTACH);
-        }).setContentDescription("Прикрепить файл до 128 КиБ");
+        });
+        attach.setContentDescription("Прикрепить файл до 1 МиБ");
+        attach.setPadding(0,dp(8),0,dp(8));
+        attach.setMinWidth(dp(38));
+        attach.setLayoutParams(new LinearLayout.LayoutParams(dp(38),-2));
         EditText draft=input(bar,"Сообщение",false);
         draft.setLayoutParams(weight());draft.setText(drafts.getOrDefault(id,""));
         draft.addTextChangedListener(new TextWatcher(){

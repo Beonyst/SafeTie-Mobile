@@ -113,9 +113,12 @@ public final class Bridge {
         while(versions.find())known.add(versions.group(1));
         String diff=run("changes",known.toString(),"","",null);
         if(!diff.contains("\"history\":[0,1,2,3]")||diff.contains("bytes"))throw new AssertionError("file reuse");
-        String appended=run("send",id,"next",known.toString(),null);
+        String appended=run("send",id,"next-"+local,known.toString(),null);
         if(!appended.contains("next")||appended.contains("bytes")||appended.contains("from-"))
             throw new AssertionError("append");
+        run("auto",dial?id:"","",route,stream);
+        if(!run("list","","","",null).contains("next-"+other))
+            throw new AssertionError("reply after attachment");
         run("lock","","","",null);
         Files.delete(db);
     }

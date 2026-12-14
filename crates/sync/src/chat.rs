@@ -6,7 +6,7 @@ use storage::Delivery;
 const PREFIX: &str = "\0SafeTie/v2/";
 const PART: usize = 2400;
 /// Bound local memory and the number of relayed envelopes.
-pub const MAX_FILE: usize = 128 * 1024;
+pub const MAX_FILE: usize = 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 /// Immutable group definition. Membership changes produce a different group.
@@ -49,6 +49,7 @@ struct Part {
 /// One logical chat item, with a file only after full hash verification.
 #[derive(Clone)]
 pub struct Item {
+    number: Option<u64>,
     /// Digest of the rendered content, independent of the local author label.
     pub revision: Id,
     /// Contact or group ID.
@@ -71,8 +72,43 @@ pub struct Item {
 pub struct Timeline {
     /// Groups visible during history retention.
     pub rooms: BTreeMap<Id, Room>,
-    /// All messages ordered by local time.
+    /// Logical posts in display order.
     pub items: Vec<Arc<Item>>,
+}
+// The descriptor ID is inside the signed, encrypted letter. It is not a
+// cipher nonce. Keep 128 random bits and the existing 32-byte wire layout.
+const ORDER_TAG: &[u8; 8] = b"STorder1";
+impl Descriptor {
+    fn number(&self) -> Option<u64> {
+        if self.nonce.starts_with(ORDER_TAG) {
+            Some(u64::from_be_bytes(self.nonce[8..16].try_into().ok()?))
+        } else {
+            None
+        }
+    }
+}
+impl Timeline {
+    // Preserve the local interleaving of authors. Only permute numbered slots
+    // of the same author in the same conversation, including delayed relays.
+    pub(super) fn order_posts(&mut self) {
+        self.items.sort_by_key(|item| item.timestamp);
+        let mut slots = BTreeMap::<(Id, Id), Vec<usize>>::new();
+        for (index, item) in self.items.iter().enumerate() {
+            if item.number.is_some() {
+                slots
+                    .entry((item.peer, item.author))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        for indices in slots.values() {
+            let mut posts: Vec<_> = indices.iter().map(|&i| self.items[i].clone()).collect();
+            posts.sort_by_key(|item| item.number);
+            for (&index, post) in indices.iter().zip(posts) {
+                self.items[index] = post;
+            }
+        }
+    }
 }
 struct Assembly {
     meta: Descriptor,
@@ -116,12 +152,13 @@ pub(super) fn incoming_chat(me: Id, author: Id, text: &str) -> Option<Id> {
         None => Some(author),
     }
 }
-fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
+pub(super) fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
     let mut result = Timeline::default();
     let mut collected = BTreeMap::new();
     for m in history {
         let author = if m.outgoing { me } else { m.peer };
         let mut item = Item {
+            number: None,
             revision: [0; 32],
             peer: m.peer,
             author,
@@ -143,6 +180,7 @@ fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
             item.peer = room.id()?;
             result.rooms.insert(item.peer, room.clone());
         }
+        item.number = meta.number();
         let key = (item.peer, author, hash(&encode(&meta)?));
         let group = collected.entry(key).or_insert_with(|| Assembly {
             meta,
@@ -192,6 +230,7 @@ fn merge(me: Id, history: Vec<Message>) -> Result<Timeline> {
             item.author,
             item.outgoing,
             item.timestamp,
+            item.number,
             item.delivery,
             &item.text,
             file,
@@ -292,7 +331,7 @@ impl Cache {
             result.rooms.extend(batch.rooms.clone());
             result.items.extend(batch.items.iter().cloned());
         }
-        result.items.sort_by_key(|m| m.timestamp);
+        result.order_posts();
         result
     }
 }
@@ -301,12 +340,21 @@ impl Node {
     pub async fn timeline(&self) -> Result<Timeline> {
         Ok(self.current_cache().await?.snapshot())
     }
-    /// Return raw rows from the same cursor used for the rendered timeline.
+    /// Logical history in the same order as the conversation view.
     pub async fn history(&self) -> Result<Vec<Message>> {
-        let cache = self.current_cache().await?;
-        let mut rows: Vec<_> = cache.rows.values().map(|r| r.message.clone()).collect();
-        rows.sort_by_key(|m| m.timestamp);
-        Ok(rows)
+        Ok(self
+            .timeline()
+            .await?
+            .items
+            .iter()
+            .map(|m| Message {
+                peer: m.peer,
+                outgoing: m.outgoing,
+                timestamp: m.timestamp,
+                text: m.text.clone(),
+                delivery: m.delivery,
+            })
+            .collect())
     }
     async fn current_cache(&self) -> Result<tokio::sync::OwnedMutexGuard<Cache>> {
         let mut cache = self.cache.clone().lock_owned().await;
@@ -353,18 +401,24 @@ impl Node {
             .await?;
         Ok(id)
     }
+    /// Send a direct post and return its first envelope digest.
+    pub async fn send(&self, id: Id, text: String) -> Result<Id> {
+        self.distribute(id, None, None, text.into_bytes()).await
+    }
     /// Send text or a file to an existing conversation.
     pub async fn post(&self, target: Id, file: Option<String>, bytes: Vec<u8>) -> Result<()> {
-        if file.is_none() && self.vault.find(target).await?.is_some() {
-            let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
-            if text.starts_with(PREFIX) {
-                return Err(Error::Invalid);
-            }
-            self.send(target, text).await?;
-            return Ok(());
-        }
-        let room = self.timeline().await?.rooms.remove(&target);
-        self.distribute(target, room, file, bytes).await
+        let room = if self.vault.find(target).await?.is_some() {
+            None
+        } else {
+            Some(
+                self.timeline()
+                    .await?
+                    .rooms
+                    .remove(&target)
+                    .ok_or(Error::Invalid)?,
+            )
+        };
+        self.distribute(target, room, file, bytes).await.map(|_| ())
     }
     async fn distribute(
         &self,
@@ -372,7 +426,7 @@ impl Node {
         room: Option<Room>,
         file: Option<String>,
         bytes: Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<Id> {
         if bytes.len() > MAX_FILE
             || file.as_deref().is_some_and(|n| !valid_file(n))
             || (file.is_none()
@@ -393,12 +447,16 @@ impl Node {
         if peers.is_empty() {
             return Err(Error::Invalid);
         }
+        let number = self.vault.next_post_number(target).await?;
         self.inventory().await?;
         let batch = blocking(move || {
+            let mut nonce: Id = crypto::random()?;
+            nonce[..8].copy_from_slice(ORDER_TAG);
+            nonce[8..16].copy_from_slice(&number.to_be_bytes());
             let meta = Descriptor {
                 room,
                 file,
-                nonce: crypto::random()?,
+                nonce,
                 size: bytes.len(),
                 digest: hash(&bytes),
             };
@@ -420,6 +478,8 @@ impl Node {
             Ok(rows)
         })
         .await?;
-        self.vault.enqueue(batch).await
+        let digest = hash(&batch.first().ok_or(Error::Invalid)?.0);
+        self.vault.enqueue(batch).await?;
+        Ok(digest)
     }
 }

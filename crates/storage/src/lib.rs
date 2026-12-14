@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 type Schema = TableDefinition<'static, &'static [u8], &'static [u8]>;
 const META: Schema = TableDefinition::new("profile_v1");
 const CONTACTS: Schema = TableDefinition::new("contacts_v1");
+/// Shared bound for stored envelopes and a peer's advertised inventory.
+pub const MAX_CHUNKS: usize = 4096;
 const CHUNKS: Schema = TableDefinition::new("chunks_v1");
 const HISTORY: Schema = TableDefinition::new("history_v1");
 
@@ -110,6 +112,23 @@ pub struct Vault {
     key: SharedSecret,
 }
 impl Vault {
+    /// Reserve a sequence number per conversation under the redb writer lock.
+    /// Failed sends can leave gaps. Readers never wait for missing numbers.
+    pub async fn next_post_number(&self, peer: Id) -> Result<u64> {
+        self.write(move |tx, key| {
+            let label = derive(&key[..], &[b"post-order/v1".as_slice(), &peer].concat())?;
+            let mut meta = db(tx.open_table(META))?;
+            let previous: u64 = match db(meta.get(&label[..]))? {
+                Some(row) => decode(&open(key, &label[..], row.value())?)?,
+                None => 0,
+            };
+            let next = previous.checked_add(1).ok_or(Error::Limit)?;
+            let value = seal(key, &label[..], &encode(&next)?)?;
+            db(meta.insert(&label[..], value.as_slice()))?;
+            Ok(next)
+        })
+        .await
+    }
     /// Persist the last authenticated outbound route, encrypted in the profile.
     pub async fn set_route(&self, id: Id, route: String) -> Result<()> {
         self.write(move |tx, key| {
@@ -376,7 +395,7 @@ impl Vault {
             if db(chunks.get(&id[..]))?.is_some() {
                 return Ok(false);
             }
-            if db(chunks.len())? + u64::from(receipt.is_some()) >= 1024 {
+            if db(chunks.len())? + u64::from(receipt.is_some()) >= MAX_CHUNKS as u64 {
                 return Err(Error::Limit);
             }
             let value = seal(&derive(&key[..], b"chunks")?, &id[..], &bytes)?;
@@ -405,7 +424,7 @@ impl Vault {
         self.write_rows(move |tx, key, changes| {
             let mut chunks = db(tx.open_table(CHUNKS))?;
             let mut history = db(tx.open_table(HISTORY))?;
-            if db(chunks.len())? + batch.len() as u64 > 1024 {
+            if db(chunks.len())? + batch.len() as u64 > MAX_CHUNKS as u64 {
                 return Err(Error::Limit);
             }
             let ck = derive(&key[..], b"chunks")?;
@@ -597,6 +616,8 @@ mod tests {
         let a = v.identity(Some(("PrivateName".into(), [1; 6]))).await?;
         assert!(v.add(a.card().clone(), a.card().id()).await.is_err());
         v.add(a.card().clone(), a.card().digest()?).await?;
+        assert_eq!(v.next_post_number([1; 32]).await?, 1);
+        assert_eq!(v.next_post_number([2; 32]).await?, 1);
         drop(v);
         assert!(!std::fs::read(&p)?.windows(11).any(|s| s == b"PrivateName"));
         assert!(
@@ -605,6 +626,7 @@ mod tests {
                 .is_err()
         );
         let v = Vault::unlock(p.clone(), pass()).await?;
+        assert_eq!(v.next_post_number([1; 32]).await?, 2);
         assert!(v.identity(None).await?.card() == a.card());
         assert!(v.find(a.card().id()).await?.is_some());
         v.remove(a.card().id()).await?;

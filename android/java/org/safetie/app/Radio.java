@@ -49,13 +49,24 @@ final class Radio implements Closeable {
         handles.add(s);
         try(BluetoothSocket connection=s){
             if(closed)throw new IOException();
-            ScheduledFuture<?> timeout=timer.schedule(()->{try{s.close();}catch(IOException ignored){}},30,TimeUnit.SECONDS);
+            // Bound connection setup and idle time without cutting off active files.
+            long start=SystemClock.elapsedRealtime();
+            java.util.concurrent.atomic.AtomicReference<Bridge.Pipe> activePipe=new java.util.concurrent.atomic.AtomicReference<>();
+            ScheduledFuture<?> timeout=timer.scheduleAtFixedRate(()->{
+                long now=SystemClock.elapsedRealtime();
+                Bridge.Pipe pipe=activePipe.get();
+                if(pipe==null||pipe.stalled(now)||now-start>=300000){
+                    try{s.close();}catch(IOException ignored){}
+                }
+            },30,5,TimeUnit.SECONDS);
             boolean connected=false;
             try{
                 if(dial)connection.connect();
                 connected=true;
                 String address=dial?s.getRemoteDevice().getAddress():"";
-                JSONObject result=Bridge.run("auto",id,secret,address,new Bridge.Pipe(s));
+                Bridge.Pipe pipe=new Bridge.Pipe(s);
+                activePipe.set(pipe);
+                JSONObject result=Bridge.run("auto",id,secret,address,pipe);
                 return result.optBoolean("joined");
             }finally{
                 timeout.cancel(false);

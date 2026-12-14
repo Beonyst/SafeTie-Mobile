@@ -7,7 +7,7 @@ use protocol_btp::BtpSession;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use storage::{Message, Vault};
+use storage::{MAX_CHUNKS, Message, Vault};
 const WEEK: u64 = 604800;
 const PAGE: usize = 128;
 fn now() -> Result<u64> {
@@ -135,17 +135,6 @@ impl Node {
     pub fn take_arrivals(&self) -> BTreeSet<Id> {
         std::mem::take(&mut *self.arrivals.lock().unwrap_or_else(|e| e.into_inner()))
     }
-    /// Encrypt and sign for a pinned destination before persisting.
-    pub async fn send(&self, id: Id, text: String) -> Result<Id> {
-        let to = self.vault.find(id).await?.ok_or(Error::Invalid)?;
-        let me = self.me.clone();
-        let outgoing = Message::new(id, true, text.clone())?;
-        let raw = blocking(move || pack(&me, &to, text)).await?;
-        let digest = hash(&raw);
-        self.inventory().await?;
-        self.vault.store(raw, Some(outgoing)).await?;
-        Ok(digest)
-    }
     async fn inventory(&self) -> Result<BTreeMap<Id, Vec<u8>>> {
         let mut map = BTreeMap::new();
         for raw in self.vault.chunks().await? {
@@ -168,10 +157,16 @@ impl Node {
             for raw in map.into_values() {
                 let e = inspect(&raw)?;
                 if let Ok(Payload::Text(from, text)) = unpack(&me, e, &contacts) {
-                    out.push((from, text))
+                    out.push(Message::new(from, false, text)?)
                 }
             }
-            Ok(out)
+            let mut timeline = chat::merge(me.card().id(), out)?;
+            timeline.order_posts();
+            Ok(timeline
+                .items
+                .iter()
+                .map(|m| (m.author, m.text.clone()))
+                .collect())
         })
         .await
     }
@@ -189,17 +184,25 @@ impl Node {
     }
     async fn pull(&self, s: &mut dyn BtpSession, map: &mut BTreeMap<Id, Vec<u8>>) -> Result<()> {
         let mut seen = BTreeSet::new();
-        for _ in 0..=8 {
+        // The sender terminates the inventory with an extra empty page.
+        // Leave room for a receipt per incoming letter. Even a full inbox must
+        // finish the request/response handshake so the reverse leg can run.
+        let mut free = MAX_CHUNKS.saturating_sub(map.len());
+        for _ in 0..=MAX_CHUNKS.div_ceil(PAGE) {
             let page: Vec<Id> = decode(&s.recv_stream().await?)?;
             if page.is_empty() {
                 return Ok(());
             }
-            if page.len() > PAGE || page.iter().any(|id| !seen.insert(*id)) || seen.len() > 1024 {
+            if page.len() > PAGE
+                || page.iter().any(|id| !seen.insert(*id))
+                || seen.len() > MAX_CHUNKS
+            {
                 return Err(Error::Invalid);
             }
             let want: Vec<_> = page
                 .into_iter()
                 .filter(|id| !map.contains_key(id))
+                .take(free / 2)
                 .collect();
             s.send_stream(&encode(&want)?).await?;
             for id in want {
@@ -207,12 +210,15 @@ impl Node {
                 if hash(&raw) != id {
                     return Err(Error::Invalid);
                 }
+                if free < 2 {
+                    continue;
+                }
                 let e = inspect(&raw)?;
                 if e.header.expires <= now()? {
                     continue;
                 }
                 if e.header.to != self.me.card().id() {
-                    self.vault.store(raw, None).await?;
+                    account_store(&mut free, self.vault.store(raw, None).await, 1)?;
                     continue;
                 }
                 let contacts = self.vault.contacts().await?;
@@ -224,7 +230,7 @@ impl Node {
                 match payload {
                     Payload::Receipt(signer, digest) => {
                         self.vault.advance(vec![digest], Some(signer)).await?;
-                        self.vault.store(raw, None).await?;
+                        account_store(&mut free, self.vault.store(raw, None).await, 1)?;
                     }
                     Payload::Text(peer, text) => {
                         let me = self.me.clone();
@@ -232,11 +238,11 @@ impl Node {
                         let ack = blocking(move || receipt(&me, &author, id, expires)).await?;
                         let chat = chat::incoming_chat(self.me.card().id(), peer, &text);
                         let message = Message::new(peer, false, text)?;
-                        if self
+                        let stored = self
                             .vault
                             .store_with_receipt(raw, Some(message), Some(ack.clone()))
-                            .await?
-                        {
+                            .await;
+                        if account_store(&mut free, stored, 2)? {
                             if let Some(chat) = chat {
                                 self.arrivals
                                     .lock()
@@ -251,6 +257,22 @@ impl Node {
             }
         }
         Err(Error::Limit)
+    }
+}
+// Another connection can fill the queue after the inventory snapshot.
+// Drain the requested page without claiming delivery of unsaved envelopes.
+fn account_store(free: &mut usize, stored: Result<bool>, slots: usize) -> Result<bool> {
+    match stored {
+        Ok(true) => {
+            *free -= slots;
+            Ok(true)
+        }
+        Ok(false) => Ok(false),
+        Err(Error::Limit) => {
+            *free = 0;
+            Ok(false)
+        }
+        Err(err) => Err(err),
     }
 }
 async fn push(s: &mut dyn BtpSession, map: &BTreeMap<Id, Vec<u8>>, vault: &Vault) -> Result<()> {
@@ -289,6 +311,82 @@ mod tests {
             Session::establish(d, &b.me, a.me.card(), false)
         )?;
         tokio::try_join!(a.sync(&mut s, true), b.sync(&mut r, false))?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn reply_after_large_attachment() -> Result<()> {
+        let (sender, phone) = tokio::try_join!(node(1), node(2))?;
+        for (local, remote) in [(&sender, &phone), (&phone, &sender)] {
+            let card = remote.me.card();
+            local.vault.add(card.clone(), card.digest()?).await?;
+        }
+        let to = phone.me.card().id();
+        sender
+            .post(to, Some("full.bin".into()), vec![7; chat::MAX_FILE])
+            .await?;
+        meet(&sender, &phone).await?;
+        assert_eq!(
+            phone.timeline().await?.items[0]
+                .file
+                .as_ref()
+                .unwrap()
+                .1
+                .len(),
+            chat::MAX_FILE
+        );
+        let reply = |text: &str| phone.send(sender.me.card().id(), text.to_owned());
+        reply("after one").await?;
+        meet(&sender, &phone).await?;
+        assert!(
+            sender
+                .history()
+                .await?
+                .iter()
+                .any(|m| m.text == "after one")
+        );
+        // More than eight pages including the receipts. The phone only listens.
+        sender
+            .post(to, Some("extra.bin".into()), vec![4; 384 * 1024])
+            .await?;
+        meet(&sender, &phone).await?;
+        assert!(sender.vault.chunks().await?.len() > 1024);
+        reply("after nine pages").await?;
+        meet(&sender, &phone).await?;
+        assert!(
+            sender
+                .history()
+                .await?
+                .iter()
+                .any(|m| m.text == "after nine pages")
+        );
+        meet(&sender, &phone).await?;
+        assert!(phone.history().await?.iter().any(|m|m.text=="after nine pages" && m.delivery==storage::Delivery::Delivered));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn burst_keeps_composition_order() -> Result<()> {
+        let (a, b) = tokio::try_join!(node(1), node(2))?;
+        for (local, remote) in [(&a, &b), (&b, &a)] {
+            let card = remote.me.card();
+            local.vault.add(card.clone(), card.digest()?).await?;
+        }
+        let expected: Vec<_> = (0..135).map(|i| format!("message {i}")).collect();
+        for text in &expected {
+            a.post(b.me.card().id(), None, text.as_bytes().to_vec())
+                .await?;
+        }
+        meet(&a, &b).await?;
+        for local in [&a, &b] {
+            let reopened = Node::new(local.vault.clone(), local.me.clone());
+            let actual: Vec<_> = reopened
+                .timeline()
+                .await?
+                .items
+                .iter()
+                .map(|m| m.text.clone())
+                .collect();
+            assert_eq!(actual, expected);
+        }
         Ok(())
     }
     #[tokio::test]
