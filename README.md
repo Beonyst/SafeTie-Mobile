@@ -1,5 +1,9 @@
 # SafeTie для Android
 
+[![Latest release](https://img.shields.io/github/v/release/Beonyst/SafeTie-Mobile)](https://github.com/Beonyst/SafeTie-Mobile/releases/latest)
+![Platform](https://img.shields.io/badge/platform-Android%208%2B-167D87)
+![Status](https://img.shields.io/badge/status-experimental-B45309)
+
 <a id="russian"></a>
 
 **Русский** · [English](#english)
