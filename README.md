@@ -1,5 +1,9 @@
 # SafeTie для Android
 
+<a id="russian"></a>
+
+**Русский** · [English](#english)
+
 Отдельное мобильное приложение для Android 8.0+ (API 26), ARM64 и x86‑64. Тестовая сборка без разрешения INTERNET. Пока используйте тестовые данные.
 
 ## Структура
@@ -121,3 +125,133 @@ cargo clippy --workspace --all-targets -- -D warnings
 Сборка использует Android SDK напрямую через javac, aapt2, D8, zipalign и apksigner. Результат — `build/SafeTie-0.5.10.apk`. Ключ для разработки генерируется в каталоге сборки Cargo под именем SafeTie-preview-test.jks, не предназначен для публикации. Для обновления установленного APK без потери данных потребуется тот же ключ. Установка тестовой версии с другим ключом поверх старой не поддерживается. Не удаляйте приложение при наличии важных данных. Для выпуска используйте собственную постоянную подпись и управление ключами вне репозитория.
 
 Тест `test-jni.ps1` запускает два JVM-процесса, каждый с собственным профилем. Он имитирует закрытие сокета, неполное чтение и ошибку записи перед повторным обменом, проверяет импорт QR, совпадение UUID, рукопожатие, полнодуплексные колбэки JNI и доставку в обе стороны по каналам процессов. В предыдущей версии на Android-эмуляторе x86‑64 проверены запуск, создание профиля и показ QR. Аппаратное соединение не проверено.
+
+---
+
+## English
+
+[Русский](#russian) · **English**
+
+**SafeTie for Android** is a standalone app for Android 8.0 and later (API 26+) on ARM64 and x86-64. The test build requests no `INTERNET` permission. Use test data only for now.
+
+## Project structure
+
+- `android/` contains the native Java interface, image picker, Android lifecycle handling, and RFCOMM support. You can scan QR codes with the camera or import them from files.
+- `crates/mobile` connects the interface to Rust through JNI. Exported symbols use a narrow exception for the `no_mangle` attribute. The code never dereferences raw pointers directly. Core crates forbid `unsafe`.
+- This repository includes `crates/{crypto,identity,protocol-btp,storage,sync,transport-api}`. You can build the app independently of the Desktop project. Keep both implementations in sync when changing QR, UUID, or BTP formats.
+- The redb database lives in the app’s private `noBackupFilesDir`. Argon2id and XChaCha20-Poly1305 protect record values. Headers and sizes remain visible. Closing your profile clears drafts. With auto-lock enabled, moving the app to the background locks your profile, except when opening the system file picker. Exported images remain wherever you saved them.
+- SafeTie combines X25519 and ML-KEM-768 for key establishment and uses ML-DSA-44 signatures. Each session has ephemeral keys. Delayed delivery uses the recipient’s long-term keys. Compromising those keys puts older envelopes at risk. The queue holds up to 4,096 chunks, and each message can contain up to 4,096 bytes of text. Entries expire after seven days. SafeTie removes expired entries the next time it processes the queue.
+
+## Avatars in chat headers in 0.5.10
+
+In a direct chat, the other person’s avatar appears next to their name. If there’s no photo, you’ll see their first initial. Select the avatar or name to open the contact card. The photo updates at the next direct exchange, even if neither of you sends a message.
+
+## Contact cards in 0.5.9
+
+Open a direct chat and select the name at the top. The card shows the last bio and avatar you received, even when the person is out of Bluetooth range. If the card was open during an exchange, reopen it to see the changes.
+
+To share your profile, go to **Profile**, select **Show my avatar and bio to my contacts**, and choose **Save profile**. Sharing is off by default, including after an upgrade from 0.5.8. Each contact with a compatible version receives your profile during your next direct encrypted exchange after you connect for the first time. Relays never forward profile cards.
+
+To hide your profile, clear the checkbox and save. Each contact’s app clears your shared details at the next direct exchange. Until then, the previous copy remains available. Removing a contact clears their card from your device. Your data stays on their device. You cannot revoke copies they saved separately.
+
+## Reactions and profiles in 0.5.8
+
+Update both devices. In a direct or group chat, press and hold a message or attachment, then choose 🔥, ❤️, 😱, 🤯, or 💔. On a computer, hold the left mouse button for half a second. Choose the same reaction again to remove it. Each person can add up to two different reactions per message. Older messages without an ID have no reaction menu.
+
+Reactions travel during regular Bluetooth exchanges and take up queue space. Each update contains the sender’s complete set of reactions for that message and a sequence number. The recipient checks the signature, conversation membership, and reaction limit, then applies the latest update. Reactions disappear when the message expires.
+
+In **Profile**, enter a bio of up to 160 characters and choose a JPEG or PNG of up to 8 MiB. SafeTie crops a square from the center and saves a thumbnail of up to 192 × 192 pixels. Choosing or removing an avatar also saves your current bio. SafeTie stores these details in the encrypted local database, excludes them from the QR code, and sends them to contacts only when sharing is enabled.
+
+## Message order in 0.5.7
+
+Update both devices to preserve the order of each sender’s new messages and attachments, even when they arrive out of order. Older messages have no sequence numbers, so SafeTie cannot reconstruct their original order.
+
+## Sync after large attachments in 0.5.6
+
+Update both devices. SafeTie sends an inventory of up to 4,096 envelopes in pages of 128 entries. After receiving all pages, the device can send replies and receipts. Queued messages remain available for subsequent exchanges until they expire.
+
+## Group chats and files in 0.5.0
+
+Everyone needs version 0.5.0 or later. In the conversation list, select **Create chat**, enter a name, and choose two to five contacts. Each participant must first add everyone else to send messages to and receive messages from the entire group. Select the name in the chat header to see a contact’s fingerprint or the group’s member list.
+
+Group membership is fixed. SafeTie encrypts a separate copy for each recipient. **Delivered** means that every recipient has acknowledged every part of the message. A group stays visible while its messages remain in local history. After seven days without messages, the group disappears along with that history.
+
+You can send files of up to 1 MiB in direct and group chats. Select **File** on Windows or **+** next to the message field on Android. If the connection drops, SafeTie requests missing parts at the next encounter. **Save file** becomes available after SafeTie assembles the file and verifies its hash. Files share the queue’s 4,096 envelope slots. If there isn’t enough room, SafeTie rejects the entire transfer.
+
+## Chat updates in 0.5.2
+
+When sending or receiving text, Android passes the row versions from the current snapshot to Rust. Rust returns indexes for unchanged rows, including completed attachments. If new messages were simply appended, the interface processes only those additions. When statuses change or messages expire, the interface reuses the remaining views. Rust reads the full history once per session. After a successful transaction, it fetches only new and changed rows, removes expired entries from the cache, and reassembles only affected messages. The cost of comparing versions in memory still depends on the number of records.
+
+To test this, open a long conversation, scroll up, select part of a draft, and receive a message. Check that the reading position, selection, and keyboard state remain intact. When you are at the bottom, new messages should appear automatically. Repeat the test with a delivery receipt, a file, and a message from another conversation.
+
+## Notifications in 0.5.3
+
+Each direct or group chat has a separate notification that hides the sender’s name and message text. Tap it to open the conversation. If your profile is locked, sign in first. The notification clears when the end of the conversation is visible, including when you open it from the chat list. If you’re reading earlier messages, scroll down. Other chat notifications and the background sync indicator stay visible.
+
+## Biometric sign-in
+
+After signing in with your password, open **Profile → Enable biometric sign-in** and confirm. Android 8 supports fingerprints. Android 9 and later use the system biometric prompt. Face recognition requires a sensor that Android authorizes for cryptographic operations. SafeTie never receives fingerprints or facial images.
+
+Android Keystore protects a separate copy of the profile key and requires confirmation for each use. If sign-in stops working after you change your enrolled biometrics, sign in with your password, disable biometric sign-in in **Profile**, and enable it again. Background sync recovery uses a separate key and can run without confirmation. Disable recovery to prevent the database from opening automatically.
+
+## Running in the background on Android
+
+After signing in, grant permission to access nearby devices and display notifications. The app starts a Bluetooth service with a persistent notification. Sync continues when you minimize the app or swipe it out of the recent apps list, as long as Android keeps the process alive.
+
+**Restore sync after restart** is a separate setting in **Profile**, off by default. When enabled, SafeTie stores an encrypted copy of the storage key protected by Android Keystore. The service can then reopen the database without a password after a process restart, an app update, or a reboot once you unlock the phone. Opening the interface still requires your password or configured biometrics. Signing out or disabling background sync removes recovery access.
+
+If you force-stop the app in Android settings, launch it manually to restart it. Clearing app data also deletes the profile. Automatic restart depends on device firmware restrictions and Bluetooth availability.
+
+In **Profile**, you can adjust the following settings.
+
+- **Background Bluetooth sync** is on by default. Turn it off to sync only while the app window is open.
+- **Lock when minimized** blocks access to the interface. Keys remain in process memory while the service runs. **Sign out of profile** stops the service and closes storage.
+- **Notification settings** opens Android settings. New messages and background sync have separate channels. Notifications hide the sender’s name and message text.
+- **App icon** changes the launcher icon independently of the color scheme. The launcher determines when the change appears.
+
+To scan a code, go to **Add → Scan with camera**. Fit the entire QR code inside the frame and tap **Capture QR code**. You can move the phone away once the frame is captured. SafeTie decodes the image in memory without saving a photo. If recognition fails, tap **Capture again**.
+
+## Delivery status
+
+- **Queued** means the device has saved the message locally.
+- **Sent** means SafeTie has written the message to a connection with a contact. That contact may be a relay.
+- **Delivered** means the recipient’s device has returned a signed receipt confirming that it saved the message. The receipt may arrive during a later exchange or through a relay.
+- **No confirmation** marks a legacy entry with no sending status.
+
+Receipts require version 0.3.2 or later on both devices. Messages received before the upgrade do not generate receipts retroactively. Receipts are encrypted, use space in the shared queue, and expire with the message.
+
+A mutual contact can continue delivery after the sender closes the app if that contact already has a copy and meets the recipient before it expires. If the sender holds the only copy, delivery requires the sender’s background service to be running or their profile to be open.
+
+## Adding contacts and automatic delivery
+
+The Android test build uses the package name `org.safetie.preview`. If the signing certificates match, install the update over the previous version to keep your profile.
+
+1. Turn on Bluetooth, open both apps, and grant access to nearby devices. Android versions earlier than 12 also require location permission for discovery. You can skip pairing in system settings.
+2. On one phone, open **Profile → My QR and meeting code**. Allow the phone to be discoverable for two minutes. Show the code only in person. When connecting to Windows, the phone displays the code.
+3. On the other device, open the **Add** tab. Scan the QR code with the camera, choose an image, or enter the 24-character code. Verify the name and fingerprint, then select the phone from the discovery list. The QR code remains valid for future discovery windows, so keep it private. Android exports it as a PNG.
+4. After a successful exchange, both devices save each other’s cards. The initiating device stores the address in encrypted storage and automatically tries contacts with known addresses. If you only imported a file, finish connecting in person. For contacts from the previous version, repeat the code exchange once.
+5. Select **Send**. Nearby devices exchange data automatically while their profiles are open or the background service is running. If the recipient is unavailable, mutual contacts with configured routes can forward queued messages. To test A → B → C, introduce A and C first, then bring A and B together, followed by B and C. The relay stores ciphertext. SafeTie has no read receipts.
+
+### Device support and limitations
+
+- Android uses RFCOMM and can connect without system pairing. The radio link lasts for the encounter. BTP verifies signatures and confirms the hybrid key. Nearby observers can detect the shared SafeTie service advertisement. Some devices may display system prompts or impose driver restrictions.
+- Android can initiate and accept connections. Windows uses WinRT to connect as a client to Android. Direct Windows-to-Windows connections are unsupported. Linux uses a separate BLE L2CAP transport.
+- Deleting a profile removes its keys, queue, and local history. Exported PNGs and data on other devices remain. You cannot change your name after profile creation because it is bound to the card fingerprint.
+- Software tests cover exchanges over JNI. Discovery and transfers across different physical Bluetooth radios still need testing.
+
+## Building on Windows
+
+Install PowerShell 7, JDK 17, Android SDK Platform 36.1, Build Tools 36.0.0, NDK r27c, and stable Rust with Cargo. Set `JAVA_HOME`, `ANDROID_HOME`, and `ANDROID_NDK_HOME`. The last variable must point to the directory containing `toolchains`. Run these commands from the mobile repository root.
+
+```powershell
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo fetch --locked
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+./test-jni.ps1
+./build.ps1
+```
+
+The build uses the Android SDK directly through javac, aapt2, D8, zipalign, and apksigner. The output is `build/SafeTie-0.5.10.apk`. The build generates a development signing key named `SafeTie-preview-test.jks` in the Cargo build directory. Use it for testing only. An in-place update that preserves your data requires the same signing key. Android cannot install a test build signed with a different key over the existing installation. **Do not uninstall the app if it contains important data.** For releases, use a permanent signing key that you manage outside the repository.
+
+The `test-jni.ps1` script starts two JVM processes with separate profiles. It simulates a closed socket, an incomplete read, and a write failure before retrying the exchange. It checks QR import, matching UUIDs, the handshake, full-duplex JNI callbacks, and delivery in both directions through process pipes. An earlier version was tested on an x86-64 Android emulator for startup, profile creation, and QR display. Connections between physical devices remain untested.
