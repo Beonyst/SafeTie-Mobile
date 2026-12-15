@@ -28,10 +28,22 @@ impl Room {
             && self.members.contains(&me)
             && self.members.contains(&author)
             && !self.name.trim().is_empty()
-            && self.name.len() <= 80
+            && self.name.chars().count() <= 80
             && !self.name.chars().any(char::is_control)
     }
 }
+#[test]
+fn room_name_counts_characters() {
+    let mut room = Room {
+        salt: [0; 32],
+        name: "Я🙂".repeat(40),
+        members: vec![[1; 32], [2; 32], [3; 32]],
+    };
+    assert!(room.valid([1; 32], [2; 32]));
+    room.name.push('я');
+    assert!(!room.valid([1; 32], [2; 32]));
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Descriptor {
     room: Option<Room>,

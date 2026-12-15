@@ -81,7 +81,7 @@ final class BiometricLogin {
         }
         FingerprintManager manager=a.getSystemService(FingerprintManager.class);
         if(manager==null||!manager.hasEnrolledFingerprints()){done.accept(null);return;}
-        AlertDialog dialog=new AlertDialog.Builder(a).setTitle("SafeTie")
+        AlertDialog dialog=new AlertDialog.Builder(a)
             .setMessage("Приложите палец к датчику")
             .setNegativeButton("Отмена",(d,i)->cancel.cancel())
             .setOnCancelListener(d->cancel.cancel()).show();
@@ -98,7 +98,7 @@ final class BiometricLogin {
     private static final class Modern {
         static void show(Activity a,Cipher cipher,CancellationSignal cancel,Consumer<Cipher> done){
             BiometricPrompt.Builder builder=new BiometricPrompt.Builder(a)
-                .setTitle("SafeTie · Подтвердите личность")
+                .setTitle("Вход в SafeTie")
                 .setNegativeButton("Отмена",a.getMainExecutor(),(dialog,which)->done.accept(null));
             if(Build.VERSION.SDK_INT>=30)
                 builder.setAllowedAuthenticators(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG);

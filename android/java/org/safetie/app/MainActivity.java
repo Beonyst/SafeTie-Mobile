@@ -19,14 +19,17 @@ import java.util.concurrent.*;
 import org.json.*;
 
 public final class MainActivity extends Activity {
+    private static final int[] ACCENTS={0xff006859,0xff2856ad};
+    private static final String[] ACCENT_NAMES={"Мятный","Синий"};
+    private static final String SHORT_PASSWORD="Пароль должен содержать не менее 12 символов";
     private int INK,BG,MINT,WHITE,MUTED,accent;
     private static final int PICK=11,SAVE=12,CONNECT=13,CAMERA=15;
     private boolean dark,adding;
     private QrScanner scanner;
     private void applyColors(){
         dark=preferences().getBoolean("dark",false);
-        accent=preferences().getInt("accent",0xff006859);
-        boolean blue=accent==0xff2856ad;
+        accent=preferences().getInt("accent",ACCENTS[0]);
+        boolean blue=accent==ACCENTS[1];
         TEAL=dark?(blue?0xffadcaff:0xff8ae5c5):accent;
         INK=dark?0xffe6f4f0:0xff163332;
         BG=dark?0xff101c1f:0xfff5f8f5;
@@ -211,7 +214,25 @@ public final class MainActivity extends Activity {
         e.setInputType(InputType.TYPE_CLASS_TEXT|(secret?InputType.TYPE_TEXT_VARIATION_PASSWORD:InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
         e.setTextSize(16);e.setTextColor(INK);e.setHintTextColor(MUTED);e.setHint(hint);
         e.setBackground(box(WHITE,13));e.setPadding(dp(15),dp(15),dp(15),dp(15));
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(6),0,dp(6));p.addView(e,lp);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(6),0,dp(6));
+        if(secret){
+            LinearLayout field=row(p);
+            field.setLayoutParams(lp);field.setBackground(box(WHITE,13));
+            field.addView(e,weight());
+            ImageButton eye=new ImageButton(this);
+            eye.setBackground(box(WHITE,13));eye.setColorFilter(TEAL);
+            eye.setImageResource(R.drawable.eye);
+            eye.setContentDescription("Показать пароль");
+            field.addView(eye,dp(48),dp(48));
+            eye.setOnClickListener(v->{
+                int start=e.getSelectionStart(),end=e.getSelectionEnd();
+                boolean show=e.getTransformationMethod()!=null;
+                e.setTransformationMethod(show?null:android.text.method.PasswordTransformationMethod.getInstance());
+                if(start>=0&&end>=0)e.setSelection(start,end);
+                eye.setImageResource(show?R.drawable.eye_off:R.drawable.eye);
+                eye.setContentDescription(show?"Скрыть пароль":"Показать пароль");
+            });
+        }else p.addView(e,lp);
         return e;
     }
     private void startPage(String title,Runnable back){
@@ -252,6 +273,8 @@ public final class MainActivity extends Activity {
     private CancellationSignal biometric;
     private void authenticate(boolean enroll){
         if(busy||biometric!=null)return;
+        getSystemService(android.view.inputmethod.InputMethodManager.class)
+            .hideSoftInputFromWindow(root.getWindowToken(),0);
         CancellationSignal signal=new CancellationSignal();
         biometric=signal;
         busy=true;
@@ -283,7 +306,9 @@ public final class MainActivity extends Activity {
         if(signal!=biometric)return;
         biometric=null;
         busy=false;
-        toast("Биометрия недоступна. Проверьте настройки телефона или войдите по паролю.");
+        new AlertDialog.Builder(this).setTitle("Биометрия недоступна")
+            .setMessage("Проверьте настройки телефона или войдите по паролю.")
+            .setPositiveButton("ОК",null).show();
     }
     private void cancelBiometric(){
         CancellationSignal signal=biometric;
@@ -319,13 +344,17 @@ public final class MainActivity extends Activity {
         EditText name=fresh?input(body,"Ваше имя",false):null;
         EditText pass=input(body,"Пароль",true);
         EditText confirm=fresh?input(body,"Повторите пароль",true):null;
-        text(body,"Не менее 12 байтов. Восстановления пароля нет.",14,MUTED);
+        if(fresh)text(body,"Не менее 12 символов. Восстановления пароля нет.",14,MUTED);
         button(body,fresh?"Создать профиль":"Войти",true,()->{
             String n=fresh?name.getText().toString().trim():"",pw=pass.getText().toString();
+            boolean shortPassword=pw.codePointCount(0,pw.length())<12;
+            // Existing profiles may have a shorter password under the previous UTF-8 limit.
+            if(shortPassword&&(fresh||pw.getBytes(StandardCharsets.UTF_8).length<12)){toast(SHORT_PASSWORD);return;}
+            if(fresh&&!pw.contentEquals(confirm.getText())){toast("Пароли не совпадают");return;}
             if(fresh&&(n.isEmpty()||n.getBytes(StandardCharsets.UTF_8).length>64||n.chars().anyMatch(Character::isISOControl))){toast("Введите имя длиной до 64 байтов");return;}
-            if(pw.getBytes(StandardCharsets.UTF_8).length<12||(fresh&&!pw.contentEquals(confirm.getText()))){toast("Проверьте длину и повтор пароля");return;}
             pass.setText("");if(fresh)confirm.setText("");
-            request(()->Bridge.run("unlock",db.getPath(),pw,n,null),this::unlocked,"Не удалось открыть профиль. Проверьте пароль.");
+            request(()->Bridge.run("unlock",db.getPath(),pw,n,null),this::unlocked,
+                shortPassword?SHORT_PASSWORD:"Не удалось открыть профиль. Проверьте пароль.");
         });
         if(!fresh&&BiometricLogin.enabled(this))
             button(body,"Войти по биометрии",false,()->authenticate(false));
@@ -362,6 +391,10 @@ public final class MainActivity extends Activity {
         startPage("Создать чат",this::contacts);
         EditText title=input(body,"Название чата",false);
         text(body,"Выберите от 2 до 5 контактов. Для ответов всем участникам нужно добавить друг друга.",15,MUTED);
+        TextView error=text(body,"Введите название (до 80 символов) и выберите от 2 до 5 контактов.",
+            16,dark?0xffffa69f:0xffad2828);
+        error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        error.setVisibility(View.GONE);
         Set<String> selected=new LinkedHashSet<>();
         JSONArray list=data.optJSONArray("contacts");
         for(int i=0;i<list.length();i++){
@@ -377,8 +410,10 @@ public final class MainActivity extends Activity {
         }
         button(body,"Создать чат",true,()->{
             String name=title.getText().toString().trim();
-            if(selected.size()<2||name.isEmpty()||name.getBytes(StandardCharsets.UTF_8).length>80){
-                toast("Укажите название до 80 байт и выберите хотя бы два контакта.");return;
+            if(selected.size()<2||name.isEmpty()||name.codePointCount(0,name.length())>80||name.chars().anyMatch(Character::isISOControl)){
+                error.setVisibility(View.VISIBLE);
+                error.post(()->error.requestRectangleOnScreen(new Rect(0,0,error.getWidth(),error.getHeight())));
+                return;
             }
             String ids=TextUtils.join(",",selected);
             request(()->Bridge.run("group",name,ids),v->{data=v;contacts();},"Не удалось создать чат");
@@ -762,10 +797,18 @@ public final class MainActivity extends Activity {
         LinearLayout themes=row(appearance);
         tab(themes,"Светлая",!dark,()->theme(false));
         tab(themes,"Тёмная",dark,()->theme(true));
-        button(appearance,accent==0xff006859?"Акцент · мятный":"Акцент · синий",false,()->{
-            preferences().edit().putInt("accent",accent==0xff006859?0xff2856ad:0xff006859).apply();
-            applyColors();profile();
-        });
+        int chosen=0;
+        for(int i=0;i<ACCENTS.length;i++)if(ACCENTS[i]==accent)chosen=i;
+        final int selected=chosen;
+        button(appearance,"Акцент · "+ACCENT_NAMES[selected],false,()->new AlertDialog.Builder(this)
+            .setTitle("Цвет акцента")
+            .setSingleChoiceItems(ACCENT_NAMES,selected,(dialog,index)->{
+                dialog.dismiss();
+                if(index==selected)return;
+                preferences().edit().putInt("accent",ACCENTS[index]).apply();
+                applyColors();profile();
+                toast("Цветовая схема обновится после перезапуска приложения");
+            }).setNegativeButton("Отмена",null).show());
         text(appearance,"Значок приложения",16,INK);
         LinearLayout icons=row(appearance);
         boolean blueIcon=blueIcon();

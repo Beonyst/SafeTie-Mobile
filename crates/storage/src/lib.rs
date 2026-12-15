@@ -203,7 +203,8 @@ impl Vault {
     /// Open a redb file or initialize a new one. Reject other formats.
     pub async fn unlock(path: PathBuf, password: Zeroizing<String>) -> Result<Self> {
         blocking(move || {
-            if password.len() < 12 {
+            // Older profiles accepted a minimum of 12 UTF-8 bytes.
+            if password.len() < 12 || (!path.exists() && password.chars().count() < 12) {
                 return Err(Error::Invalid);
             }
             let database = if path == std::path::Path::new(":memory:") {
@@ -222,6 +223,7 @@ impl Vault {
                         .ok_or(Error::Storage)?
                         .try_into()
                         .map_err(|_| Error::Storage)?,
+                    None if password.chars().count() < 12 => return Err(Error::Invalid),
                     None => crypto::random::<16>()?,
                 };
                 let mut master = SharedSecret::default();
@@ -567,6 +569,12 @@ impl ContactStore for Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn password_length_counts_characters() {
+        let open = |pw| Vault::unlock(":memory:".into(), Zeroizing::new(pw));
+        assert!(open("я".repeat(11)).await.is_err());
+        assert!(open("я".repeat(12)).await.is_ok());
+    }
     #[tokio::test]
     async fn incremental_snapshots() -> Result<()> {
         let path = std::env::temp_dir().join(format!(

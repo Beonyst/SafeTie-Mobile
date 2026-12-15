@@ -18,6 +18,14 @@
 - Хранилище redb в приватном каталоге noBackupFilesDir. Argon2id и XChaCha20-Poly1305 защищают значения. Заголовки и размеры видимы. Закрытие профиля сбрасывает черновики, при включённой автоблокировке уход в фон блокирует профиль, кроме вызова системного выбора файлов. Экспортированные изображения остаются в месте сохранения.
 - Гибридное установление ключа X25519 + ML-KEM-768 и подписи ML-DSA-44. Сеанс имеет эфемерные ключи. Для отложенной доставки используются долговременные ключи адресата. Их компрометация ставит под угрозу старые конверты. Очередь до 4096 чанков, текст до 4096 байтов, срок хранения семь дней. Истёкшие записи удаляются при следующей обработке очереди.
 
+## Обновление входа, оформления и групповых чатов
+
+- **Пароль.** Нажмите на значок глаза, чтобы показать или скрыть пароль в любом из двух полей. Для нового профиля нужно не менее 12 символов. Сначала приложение проверяет длину, затем совпадение паролей. Старые пароли продолжают работать.
+- **Поворот экрана.** Введённый текст и положение курсора сохраняются. Открытый профиль остаётся доступным. Автоблокировка при сворачивании работает как прежде.
+- **Биометрия.** Перед запросом подтверждения приложение скрывает клавиатуру. Заголовок системного окна стал короче.
+- **Оформление.** В разделе «Профиль» → «Оформление» нажмите «Акцент». В списке отмечен текущий цвет. Выберите мятный или синий. После смены цвета появится уведомление о перезапуске приложения.
+- **Групповые чаты.** Введите название длиной до 80 символов и выберите от 2 до 5 контактов. Если что-то нужно исправить, подсказка появится прямо в форме.
+
 ## Аватар в чате в 0.5.10
 
 В личном чате рядом с именем собеседника отображается его аватар. Если фотографии нет, видна первая буква имени. Нажмите на аватар или имя, чтобы открыть карточку. При следующем прямом обмене фотография в шапке обновится, даже если новых сообщений нет.
@@ -145,6 +153,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 - This repository includes `crates/{crypto,identity,protocol-btp,storage,sync,transport-api}`. You can build the app independently of the Desktop project. Keep both implementations in sync when changing QR, UUID, or BTP formats.
 - The redb database lives in the app’s private `noBackupFilesDir`. Argon2id and XChaCha20-Poly1305 protect record values. Headers and sizes remain visible. Closing your profile clears drafts. With auto-lock enabled, moving the app to the background locks your profile, except when opening the system file picker. Exported images remain wherever you saved them.
 - SafeTie combines X25519 and ML-KEM-768 for key establishment and uses ML-DSA-44 signatures. Each session has ephemeral keys. Delayed delivery uses the recipient’s long-term keys. Compromising those keys puts older envelopes at risk. The queue holds up to 4,096 chunks, and each message can contain up to 4,096 bytes of text. Entries expire after seven days. SafeTie removes expired entries the next time it processes the queue.
+
+## Sign-in, appearance, and group chat updates
+
+- **Passwords.** Tap the eye icon in either field to show or hide your password. New profiles require at least 12 characters. The app checks the length first, then checks whether the passwords match. Existing passwords still work.
+- **Screen rotation.** Rotating your phone preserves the text you entered and the cursor position. Your profile stays open. Auto-lock still works when you switch to another app.
+- **Biometrics.** The app hides the keyboard before requesting authentication. The system prompt now has a shorter title.
+- **Appearance.** Go to **Profile → Appearance → Accent** to choose mint or blue. The list marks the current color. After you select a different color, the app displays a notice about restarting.
+- **Group chats.** Enter a name of up to 80 characters and select 2 to 5 contacts. If anything needs correcting, a message appears directly in the form.
 
 ## Avatars in chat headers in 0.5.10
 

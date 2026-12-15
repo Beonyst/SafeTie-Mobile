@@ -24,7 +24,7 @@
             </intent-filter>
         </receiver>
         <service android:name="org.safetie.app.SyncService" android:foregroundServiceType="connectedDevice" android:stopWithTask="false" android:exported="false"/>
-        <activity android:name="org.safetie.app.MainActivity" android:launchMode="singleTask" android:exported="true" android:windowSoftInputMode="adjustResize"/>
+        <activity android:name="org.safetie.app.MainActivity" android:launchMode="singleTask" android:exported="true" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:windowSoftInputMode="adjustResize"/>
         <activity-alias android:name="org.safetie.app.Mint" android:targetActivity="org.safetie.app.MainActivity" android:exported="true" android:icon="@drawable/logo">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
