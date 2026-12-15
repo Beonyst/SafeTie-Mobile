@@ -18,7 +18,7 @@
 - Хранилище redb в приватном каталоге noBackupFilesDir. Argon2id и XChaCha20-Poly1305 защищают значения. Заголовки и размеры видимы. Закрытие профиля сбрасывает черновики, при включённой автоблокировке уход в фон блокирует профиль, кроме вызова системного выбора файлов. Экспортированные изображения остаются в месте сохранения.
 - Гибридное установление ключа X25519 + ML-KEM-768 и подписи ML-DSA-44. Сеанс имеет эфемерные ключи. Для отложенной доставки используются долговременные ключи адресата. Их компрометация ставит под угрозу старые конверты. Очередь до 4096 чанков, текст до 4096 байтов, срок хранения семь дней. Истёкшие записи удаляются при следующей обработке очереди.
 
-## Обновление входа, оформления и групповых чатов
+## Вход, оформление и групповые чаты в 0.5.11
 
 - **Пароль.** Нажмите на значок глаза, чтобы показать или скрыть пароль в любом из двух полей. Для нового профиля нужно не менее 12 символов. Сначала приложение проверяет длину, затем совпадение паролей. Старые пароли продолжают работать.
 - **Поворот экрана.** Введённый текст и положение курсора сохраняются. Открытый профиль остаётся доступным. Автоблокировка при сворачивании работает как прежде.
@@ -134,7 +134,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ./build.ps1
 ```
 
-Сборка использует Android SDK напрямую через javac, aapt2, D8, zipalign и apksigner. Результат — `build/SafeTie-0.5.10.apk`. Ключ для разработки генерируется в каталоге сборки Cargo под именем SafeTie-preview-test.jks, не предназначен для публикации. Для обновления установленного APK без потери данных потребуется тот же ключ. Установка тестовой версии с другим ключом поверх старой не поддерживается. Не удаляйте приложение при наличии важных данных. Для выпуска используйте собственную постоянную подпись и управление ключами вне репозитория.
+Сборка использует Android SDK напрямую через javac, aapt2, D8, zipalign и apksigner. Результат — `build/SafeTie-0.5.11.apk`. Ключ для разработки генерируется в каталоге сборки Cargo под именем SafeTie-preview-test.jks, не предназначен для публикации. Для обновления установленного APK без потери данных потребуется тот же ключ. Установка тестовой версии с другим ключом поверх старой не поддерживается. Не удаляйте приложение при наличии важных данных. Для выпуска используйте собственную постоянную подпись и управление ключами вне репозитория.
 
 Тест `test-jni.ps1` запускает два JVM-процесса, каждый с собственным профилем. Он имитирует закрытие сокета, неполное чтение и ошибку записи перед повторным обменом, проверяет импорт QR, совпадение UUID, рукопожатие, полнодуплексные колбэки JNI и доставку в обе стороны по каналам процессов. В предыдущей версии на Android-эмуляторе x86‑64 проверены запуск, создание профиля и показ QR. Аппаратное соединение не проверено.
 
@@ -154,7 +154,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - The redb database lives in the app’s private `noBackupFilesDir`. Argon2id and XChaCha20-Poly1305 protect record values. Headers and sizes remain visible. Closing your profile clears drafts. With auto-lock enabled, moving the app to the background locks your profile, except when opening the system file picker. Exported images remain wherever you saved them.
 - SafeTie combines X25519 and ML-KEM-768 for key establishment and uses ML-DSA-44 signatures. Each session has ephemeral keys. Delayed delivery uses the recipient’s long-term keys. Compromising those keys puts older envelopes at risk. The queue holds up to 4,096 chunks, and each message can contain up to 4,096 bytes of text. Entries expire after seven days. SafeTie removes expired entries the next time it processes the queue.
 
-## Sign-in, appearance, and group chat updates
+## Sign-in, appearance, and group chat updates in 0.5.11
 
 - **Passwords.** Tap the eye icon in either field to show or hide your password. New profiles require at least 12 characters. The app checks the length first, then checks whether the passwords match. Existing passwords still work.
 - **Screen rotation.** Rotating your phone preserves the text you entered and the cursor position. Your profile stays open. Auto-lock still works when you switch to another app.
@@ -272,6 +272,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 ./build.ps1
 ```
 
-The build uses the Android SDK directly through javac, aapt2, D8, zipalign, and apksigner. The output is `build/SafeTie-0.5.10.apk`. The build generates a development signing key named `SafeTie-preview-test.jks` in the Cargo build directory. Use it for testing only. An in-place update that preserves your data requires the same signing key. Android cannot install a test build signed with a different key over the existing installation. **Do not uninstall the app if it contains important data.** For releases, use a permanent signing key that you manage outside the repository.
+The build uses the Android SDK directly through javac, aapt2, D8, zipalign, and apksigner. The output is `build/SafeTie-0.5.11.apk`. The build generates a development signing key named `SafeTie-preview-test.jks` in the Cargo build directory. Use it for testing only. An in-place update that preserves your data requires the same signing key. Android cannot install a test build signed with a different key over the existing installation. **Do not uninstall the app if it contains important data.** For releases, use a permanent signing key that you manage outside the repository.
 
 The `test-jni.ps1` script starts two JVM processes with separate profiles. It simulates a closed socket, an incomplete read, and a write failure before retrying the exchange. It checks QR import, matching UUIDs, the handshake, full-duplex JNI callbacks, and delivery in both directions through process pipes. An earlier version was tested on an x86-64 Android emulator for startup, profile creation, and QR display. Connections between physical devices remain untested.
