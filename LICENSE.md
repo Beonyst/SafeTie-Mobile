@@ -1,5 +1,7 @@
 # MIT License
 
+[Русский](#russian) · **English**
+
 Copyright (c) 2026 Beonyst
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -21,8 +23,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 END OF TERMS AND CONDITIONS
-
-[Русский](#russian) · **English**
 
 ---
 
