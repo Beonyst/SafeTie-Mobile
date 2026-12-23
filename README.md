@@ -8,7 +8,7 @@
 
 **Русский** · [English](#english)
 
-[Участие в проекте](CONTRIBUTING.md#russian) · [Правила общения](CODE_OF_CONDUCT.md#russian) · [Безопасность](SECURITY.md#russian) · [Лицензия MIT](LICENSE.md#russian)
+[Участие в проекте](CONTRIBUTING.md#russian) · [Правила общения](CODE_OF_CONDUCT.md#russian) · [Безопасность](SECURITY.md#russian) · [Лицензия MITNC-1.0](LICENSE.md#russian)
 
 Отдельное мобильное приложение для Android 8.0+ (API 26), ARM64 и x86‑64. Тестовая сборка без разрешения INTERNET. Пока используйте тестовые данные.
 
@@ -146,7 +146,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 [Русский](#russian) · **English**
 
-[Contributing](CONTRIBUTING.md#english) · [Code of conduct](CODE_OF_CONDUCT.md#english) · [Security](SECURITY.md#english) · [MIT License](LICENSE.md#mit-license)
+[Contributing](CONTRIBUTING.md#english) · [Code of conduct](CODE_OF_CONDUCT.md#english) · [Security](SECURITY.md#english) · [MITNC-1.0 License](LICENSE.md#english)
 
 **SafeTie for Android** is a standalone app for Android 8.0 and later (API 26+) on ARM64 and x86-64. The test build requests no `INTERNET` permission. Use test data only for now.
 
